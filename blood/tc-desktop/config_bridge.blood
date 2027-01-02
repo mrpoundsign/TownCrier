@@ -1,7 +1,7 @@
 namespace tc_desktop
 
 // Lossless Go config.json bridge for tc-desktop:
-// - Uses tc_config.LoadedGoConfig (load_go_config_safe / save_go_config_safe)
+// - Uses tc_config.LoadedAppConfig (load_app_config_safe / save_app_config_safe)
 // - Preserves untouched sections, unknown keys, audio.spatial_audio, plugin_settings,
 //   approved_export_paths, trusted_native metadata, and full 92-field bot sub-actions verbatim
 // - Enforces hard parse-error write-guard (never overwrites a corrupt config.json)
@@ -9,15 +9,15 @@ namespace tc_desktop
 // - Scrubs/hydrates secrets via OS keyring (tc_secrets canonical Go keys)
 
 @derive(Eq, Show)
-pub struct LoadedGoConfigEvent {
-    pub config: tc_config.GoConfig
+pub struct LoadedConfigEvent {
+    pub config: tc_config.AppConfig
     pub raw_json: Option<str>
     pub from_existing_file: bool
     pub load_error: Option<str>
 }
 
-pub fn LoadedGoConfigEvent.from_loaded(l: tc_config.LoadedGoConfig) -> LoadedGoConfigEvent {
-    LoadedGoConfigEvent {
+pub fn LoadedConfigEvent.from_loaded(l: tc_config.LoadedAppConfig) -> LoadedConfigEvent {
+    LoadedConfigEvent {
         config: l.config.clone()
         raw_json: l.raw_json.clone()
         from_existing_file: l.from_existing_file
@@ -25,8 +25,8 @@ pub fn LoadedGoConfigEvent.from_loaded(l: tc_config.LoadedGoConfig) -> LoadedGoC
     }
 }
 
-pub fn LoadedGoConfigEvent.into_loaded(e: LoadedGoConfigEvent) -> tc_config.LoadedGoConfig {
-    tc_config.LoadedGoConfig {
+pub fn LoadedConfigEvent.into_loaded(e: LoadedConfigEvent) -> tc_config.LoadedAppConfig {
+    tc_config.LoadedAppConfig {
         config: e.config.clone()
         raw_json: e.raw_json.clone()
         from_existing_file: e.from_existing_file
@@ -72,7 +72,7 @@ pub fn list_config_snapshots(config_path: str) -> Vec<ConfigSnapshotInfo> needs 
     out
 }
 
-pub fn rollback_config_snapshot(config_path: str, snapshot_path: str) -> Result<tc_config.LoadedGoConfig, str> needs { std.sys.Fs } {
+pub fn rollback_config_snapshot(config_path: str, snapshot_path: str) -> Result<tc_config.LoadedAppConfig, str> needs { std.sys.Fs } {
     let clean_cfg = config_path.trim()
     let clean_snap = snapshot_path.trim()
     if (clean_cfg.is_empty() || clean_snap.is_empty()) {
@@ -86,7 +86,7 @@ pub fn rollback_config_snapshot(config_path: str, snapshot_path: str) -> Result<
         std.sys.IoError { .. } => return .Err("failed reading snapshot: ${clean_snap}")
         std.Malformed { .. } => return .Err("snapshot is not valid UTF-8: ${clean_snap}")
     }
-    let parsed = match (tc_config.decode_go_config_lossless(raw)) {
+    let parsed = match (tc_config.decode_app_config_lossless(raw)) {
         .Ok(l) => l
         .Err(err) => return .Err("snapshot is invalid JSON: ${err}")
     }
@@ -106,8 +106,8 @@ pub fn rollback_config_snapshot(config_path: str, snapshot_path: str) -> Result<
 pub fn import_backup_zip_to_paths(
     zip_path: str,
     paths: TownCrierPaths,
-    cur_loaded: tc_config.LoadedGoConfig,
-) -> Result<tc_config.LoadedGoConfig, str> needs { std.sys.Fs } {
+    cur_loaded: tc_config.LoadedAppConfig,
+) -> Result<tc_config.LoadedAppConfig, str> needs { std.sys.Fs } {
     let clean_zip = zip_path.trim()
     if (clean_zip.is_empty()) {
         return .Err("enter a backup ZIP or JSON file path first")
@@ -123,13 +123,13 @@ pub fn import_backup_zip_to_paths(
         let cfg_text = std.text.from_utf8(parsed.config_bytes) catch {
             _ => return .Err("backup config is not valid UTF-8")
         }
-        let next_loaded = match (tc_config.decode_go_config_lossless(cfg_text)) {
+        let next_loaded = match (tc_config.decode_app_config_lossless(cfg_text)) {
             .Ok(l) => l
             .Err(err) => {
                 // Support importing legacy blood-config.json backups cleanly.
-                let fallback_cfg = tc_config.default_go_config()
+                let fallback_cfg = tc_config.default_app_config()
                 if (tc_config.import_legacy_blood_config_json(cfg_text, mut fallback_cfg) is .Ok(())) {
-                    tc_config.LoadedGoConfig {
+                    tc_config.LoadedAppConfig {
                         config: fallback_cfg
                         raw_json: .None
                         from_existing_file: true
@@ -140,17 +140,17 @@ pub fn import_backup_zip_to_paths(
                 }
             }
         }
-        // Only write config through save_go_config_safe if current file didn't have a hard parse error,
+        // Only write config through save_app_config_safe if current file didn't have a hard parse error,
         // otherwise write directly after validating the backup itself (intentional user restore!).
         if (cur_loaded.load_error is .None) {
-            out_loaded = tc_config.save_go_config_safe(paths.config_path, cur_loaded, next_loaded.config)?
+            out_loaded = tc_config.save_app_config_safe(paths.config_path, cur_loaded, next_loaded.config)?
         } else {
-            let enc = tc_config.encode_go_config_merged(next_loaded.config, next_loaded.raw_json, false)
+            let enc = tc_config.encode_app_config_merged(next_loaded.config, next_loaded.raw_json, false)
             ensure_parent_dir(paths.config_path)
             std.sys.write_text(paths.config_path, enc) catch {
                 std.sys.IoError { .. } => return .Err("failed writing restored config: ${paths.config_path}")
             }
-            out_loaded = tc_config.LoadedGoConfig {
+            out_loaded = tc_config.LoadedAppConfig {
                 config: next_loaded.config
                 raw_json: .Some(enc)
                 from_existing_file: true
@@ -166,7 +166,7 @@ pub fn import_backup_zip_to_paths(
     .Ok(out_loaded)
 }
 
-fn overlay_desktop_persisted_onto_go_config(old: DesktopPersistedConfig, mut cfg: tc_config.GoConfig) {
+fn overlay_desktop_persisted_onto_go_config(old: DesktopPersistedConfig, mut cfg: tc_config.AppConfig) {
     cfg.audio.volume = std.num.clamp<f32>(old.volume, 0.0, 1.0)
     if (!old.audio_sink.trim().is_empty()) { cfg.audio.device_name = old.audio_sink.trim() }
     if (!old.mic_source.trim().is_empty()) { cfg.audio.mic_device_name = old.mic_source.trim() }
@@ -238,8 +238,8 @@ fn overlay_desktop_persisted_onto_go_config(old: DesktopPersistedConfig, mut cfg
 
 // Loads Go config.json safely with one-time fallback import from legacy blood-config.json
 // ONLY when config.json does not exist yet.
-pub fn load_go_config_with_legacy_fallback(paths: TownCrierPaths) -> tc_config.LoadedGoConfig needs { std.sys.Fs } {
-    let loaded = tc_config.load_go_config_safe(paths.config_path)
+pub fn load_app_config(paths: TownCrierPaths) -> tc_config.LoadedAppConfig needs { std.sys.Fs } {
+    let loaded = tc_config.load_app_config_safe(paths.config_path)
     if (loaded.from_existing_file || (loaded.load_error is .Some(_))) {
         return loaded
     }
@@ -248,7 +248,7 @@ pub fn load_go_config_with_legacy_fallback(paths: TownCrierPaths) -> tc_config.L
         return loaded
     }
     let legacy_raw = std.sys.Fs.read_text(paths.legacy_blood_config_path) catch { _ => return loaded }
-    let cfg = tc_config.default_go_config()
+    let cfg = tc_config.default_app_config()
     // First try DesktopPersistedConfig (actual legacy blood-config.json shape written by Blood).
     let parsed_doc: Option<std.json.Value> = try { .Some(std.json.Value.parse(legacy_raw)?) } catch { _ => .None }
     if (parsed_doc is .Some(doc) && doc.is_object()) {
@@ -258,7 +258,7 @@ pub fn load_go_config_with_legacy_fallback(paths: TownCrierPaths) -> tc_config.L
             } catch { _ => .None }
             if (old_opt is .Some(old_pc)) {
                 overlay_desktop_persisted_onto_go_config(old_pc, mut cfg)
-                return tc_config.LoadedGoConfig {
+                return tc_config.LoadedAppConfig {
                     config: cfg
                     raw_json: .None
                     from_existing_file: false
@@ -268,7 +268,7 @@ pub fn load_go_config_with_legacy_fallback(paths: TownCrierPaths) -> tc_config.L
         }
     }
     if (tc_config.import_legacy_blood_config_json(legacy_raw, mut cfg) is .Ok(())) {
-        return tc_config.LoadedGoConfig {
+        return tc_config.LoadedAppConfig {
             config: cfg
             raw_json: .None
             from_existing_file: false
@@ -278,9 +278,9 @@ pub fn load_go_config_with_legacy_fallback(paths: TownCrierPaths) -> tc_config.L
     loaded
 }
 
-// Scrubs any legacy plaintext secrets from GoConfig into OS keyring using Go canonical keys.
+// Scrubs any legacy plaintext secrets from AppConfig into OS keyring using Go canonical keys.
 // Returns (cleaned_config, migrated_any).
-pub fn scrub_go_config_secrets(cfg_in: tc_config.GoConfig) -> (tc_config.GoConfig, bool) needs { tc_secrets.SecretsSys } {
+pub fn scrub_go_config_secrets(cfg_in: tc_config.AppConfig) -> (tc_config.AppConfig, bool) needs { tc_secrets.SecretsSys } {
     let cfg = cfg_in.clone()
     let migrated = false
 
@@ -334,7 +334,7 @@ pub fn scrub_go_config_secrets(cfg_in: tc_config.GoConfig) -> (tc_config.GoConfi
 }
 
 // Hydrates all Go-canonical keyring secrets into DesktopState memory (never plaintext JSON).
-pub fn hydrate_go_secrets_from_keyring(mut s: DesktopState) needs { tc_secrets.SecretsSys } {
+pub fn hydrate_secrets_from_keyring(mut s: DesktopState) needs { tc_secrets.SecretsSys } {
     let tw_oauth = tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_OAUTH) ?? ""
     let tw_refresh = tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_REFRESH) ?? ""
     let tw_exp = std.num.parse_i64((tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_TOKEN_EXPIRY) ?? "").trim()) ?? 0
@@ -548,7 +548,6 @@ pub fn apply_path_picked(mut s: DesktopState, target: str, path: str) {
         mark_dirty(mut s)
     } else if (target == "tts_model_path") {
         s.tts_model_path = clean
-        s.go_tts_dirty = true
         mark_dirty(mut s)
     } else if (target == "backup_import") {
         s.backup_import_path = clean
@@ -583,7 +582,6 @@ pub fn apply_path_picked(mut s: DesktopState, target: str, path: str) {
             }
             n.sound_file = clean
             s.global_notifications.insert(ek, n)
-            s.go_platforms_dirty = true
             mark_dirty(mut s)
         }
     } else if (target.starts_with("plat_notif:")) {
@@ -602,7 +600,6 @@ pub fn apply_path_picked(mut s: DesktopState, target: str, path: str) {
                     }
                     n.sound_file = clean
                     s.platforms[pi].notifications.insert(ek, n)
-                    s.go_platforms_dirty = true
                     mark_dirty(mut s)
                 }
             }
@@ -924,6 +921,51 @@ pub fn go_plugin_styles_to_ws(pmap: Map<str, tc_config.GoPluginOverlayStyle>) ->
     out
 }
 
+pub fn ws_plugin_styles_to_app(
+    pmap: Map<str, tc_ws.PluginOverlayStyle>,
+    base: Map<str, tc_config.GoPluginOverlayStyle>,
+) -> Map<str, tc_config.GoPluginOverlayStyle> {
+    let out: Map<str, tc_config.GoPluginOverlayStyle> = Map.new()
+    pmap.for_each { k, st =>
+        let vals: Map<str, std.json.Value> = Map.new()
+        let base_vals_opt = base.get_view(k)
+        st.values.for_each { vk, vs =>
+            let preserved: Option<std.json.Value> = match (base_vals_opt) {
+                .Some(bst) => match (bst.values.get_view(vk)) {
+                    .Some(.Bool { .. }) => if (vs == "true") {
+                        Option.Some(std.json.Value.Bool { value: true })
+                    } else if (vs == "false") {
+                        Option.Some(std.json.Value.Bool { value: false })
+                    } else {
+                        Option.None
+                    }
+                    .Some(.Number { .. }) => {
+                        let parsed_n: Option<f64> = try { .Some(std.num.parse_f64(vs.trim())?) } catch { _ => .None }
+                        if (parsed_n is .Some(_)) {
+                            Option.Some(std.json.Value.Number { value: std.json.Number { text: vs.trim() } })
+                        } else {
+                            Option.None
+                        }
+                    }
+                    _ => Option.None
+                }
+                .None => Option.None
+            }
+            match (preserved) {
+                .Some(jv) => vals.insert(vk.clone(), jv)
+                .None => vals.insert(vk.clone(), std.json.Value.Str { value: vs.clone() })
+            }
+        }
+        out.insert(k.clone(), tc_config.GoPluginOverlayStyle {
+            values: vals
+            custom_css: st.custom_css.clone()
+            use_host_theme: st.use_host_theme
+            hide_card_borders: st.hide_card_borders
+        })
+    }
+    out
+}
+
 pub fn sync_queue_cfg_to_session(mut s: DesktopState) {
     let max_age = std.num.clamp<i64>(s.queue_max_age_sec, 1, 300)
     let thresh = std.num.clamp<i64>(s.queue_catchup_threshold, 1, 100)
@@ -938,10 +980,10 @@ pub fn sync_queue_cfg_to_session(mut s: DesktopState) {
     s.session.queue.catchup_speed = spd
 }
 
-// Applies a LoadedGoConfig onto DesktopState without discarding raw_json or untouched fields.
-pub fn apply_loaded_go_config(mut s: DesktopState, loaded: tc_config.LoadedGoConfig) {
-    s.go_config_active = true
-    s.loaded_go_config = loaded.clone()
+// Applies a LoadedAppConfig onto DesktopState without discarding raw_json or untouched fields.
+pub fn apply_loaded_config(mut s: DesktopState, loaded: tc_config.LoadedAppConfig) {
+    s.config_store_active = true
+    s.loaded_config = loaded.clone()
     s.config_load_error = match (loaded.load_error) {
         .Some(err) => err.clone()
         .None => ""
@@ -958,7 +1000,7 @@ pub fn apply_loaded_go_config(mut s: DesktopState, loaded: tc_config.LoadedGoCon
     s.update_check_on_startup = cfg.update.check_on_startup
     s.update_skipped_version = cfg.update.skipped_version.clone()
 
-    // Audio (NO 3D spatial audio UI fields per BD11 — spatial_audio preserved in loaded_go_config!)
+    // Audio (NO 3D spatial audio UI fields per BD11 — spatial_audio preserved in loaded_config!)
     s.volume = std.num.clamp<f32>(cfg.audio.volume, 0.0, 1.0)
     s.selected_sink = if (!cfg.audio.device_name.is_empty()) { cfg.audio.device_name.clone() } else { cfg.audio.device_id.clone() }
     s.audio_outputs = cfg.audio.outputs.clone()
@@ -1102,11 +1144,6 @@ pub fn apply_loaded_go_config(mut s: DesktopState, loaded: tc_config.LoadedGoCon
     s.likes_mode_idx = if (s.chat_overlay_behavior.tiktok_likes_mode == "ticker") { 1u64 } else if (s.chat_overlay_behavior.tiktok_likes_mode == "feed") { 2u64 } else { 0u64 }
     s.go_plugin_overlay_styles = cfg.websocket.plugin_overlay_styles.clone()
     s.plugin_overlay_styles = go_plugin_styles_to_ws(cfg.websocket.plugin_overlay_styles)
-    s.go_unified_layout_dirty = false
-    s.go_overlay_styles_dirty = false
-    s.go_plugin_styles_dirty = false
-    s.go_live_logs_dirty = false
-
     // Remote
     s.session.config.remote.enabled = cfg.remote.enabled
     s.remote_url = cfg.remote.endpoint_url.clone()
@@ -1196,8 +1233,7 @@ pub fn apply_loaded_go_config(mut s: DesktopState, loaded: tc_config.LoadedGoCon
     s.go_plugin_settings = cfg.plugins.plugin_settings.clone()
     s.go_approved_export_paths = cfg.plugins.approved_export_paths.clone()
 
-    // Bot metadata + full cfg.bot hydration (original 92-field sub-actions stay untouched in
-    // loaded_go_config.config.bot unless s.go_bot_dirty becomes true!)
+    // Bot metadata + full cfg.bot hydration (always serialized directly in build_config!)
     s.bot_enabled = cfg.bot.enabled
     s.bot_obs_enabled = cfg.bot.obs.enabled
     s.bot_obs_auto_reconnect = cfg.bot.obs.auto_reconnect
@@ -1218,13 +1254,8 @@ pub fn apply_loaded_go_config(mut s: DesktopState, loaded: tc_config.LoadedGoCon
     s.sb_bridge_endpoint = if (cfg.bot.streamerbot.bridge_endpoint.trim().is_empty()) { "/" } else { cfg.bot.streamerbot.bridge_endpoint.clone() }
     s.sb_allow_csharp_oauth = cfg.bot.streamerbot.allow_csharp_oauth_credentials
     hydrate_go_bot_into_state(mut s, cfg.bot)
-    s.go_bot_dirty = false
-    s.go_bot_actions_dirty = false
-    s.go_bot_tabs_dirty = false
-
     // Viewers, Global Notifications & Platforms
     s.viewers = go_viewers_to_rows(cfg.viewers)
-    s.go_viewers_dirty = false
     let merged_gn = default_global_notifications()
     let cfg_gn_empty = cfg.global_notifications.len() == 0u64
     cfg.global_notifications.for_each { k, v =>
@@ -1264,16 +1295,14 @@ pub fn apply_loaded_go_config(mut s: DesktopState, loaded: tc_config.LoadedGoCon
             }
         }
     }
-    s.go_platforms_dirty = false
-
     sync_platform_rules_to_session(mut s)
     rebuild_plugin_overlay_widgets(mut s)
     s.unified_layout = tc_ws.parse_unified_layout_json(cfg.websocket.unified_layout_json, s.plugin_overlay_widgets.view_of())
 }
 
-// Primary Go-compatible live initializer (wraps loaded GoConfig directly for zero-munge round-trip).
-pub fn DesktopState.live_init_go(
-    loaded: tc_config.LoadedGoConfig,
+// Primary Go-compatible live initializer (wraps loaded AppConfig directly for zero-munge round-trip).
+pub fn DesktopState.init_from_config(
+    loaded: tc_config.LoadedAppConfig,
     saved_feed: Vec<FeedEntry>,
     legacy_viewers: Vec<ViewerRow>,
     saved_vars: Vec<(str, str)>,
@@ -1283,19 +1312,18 @@ pub fn DesktopState.live_init_go(
     s.is_live = true
     s.logs_sub_tab = 1u64
     s.available_voices = voice_list()
-    apply_loaded_go_config(mut s, loaded)
+    apply_loaded_config(mut s, loaded)
     s.feed = saved_feed.clone()
     // One-time viewer import fallback when config.json has empty viewers and legacy blood-events.db had rows
     if (s.viewers.len() == 0u64 && legacy_viewers.len() > 0u64) {
         s.viewers = legacy_viewers.clone()
-        s.go_viewers_dirty = true
     }
     for (k, val) in saved_vars {
         s.session.bot_engine.global_vars.insert(k.clone(), val.clone())
     }
     s.discovered_plugins = plugins.clone()
     rebuild_plugin_overlay_widgets(mut s)
-    s.unified_layout = tc_ws.parse_unified_layout_json(s.loaded_go_config.config.websocket.unified_layout_json, s.plugin_overlay_widgets.view_of())
+    s.unified_layout = tc_ws.parse_unified_layout_json(s.loaded_config.config.websocket.unified_layout_json, s.plugin_overlay_widgets.view_of())
     auto_start_eligible_plugins(mut s)
     if (!s.config_load_error.is_empty()) {
         toast(mut s, "CONFIG LOAD ERROR (write-guard active): ${s.config_load_error}", true)
@@ -1305,14 +1333,14 @@ pub fn DesktopState.live_init_go(
     s
 }
 
-// Builds a GoConfig starting from loaded_go_config.config so every untouched field
+// Builds a AppConfig starting from loaded_config.config so every untouched field
 // (including audio.spatial_audio, plugin_settings, approved_export_paths, trusted_native metadata,
 // and full 92-field bot sub-actions) is preserved verbatim.
-pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
-    let cfg = if (s.go_config_active) {
-        s.loaded_go_config.config.clone()
+pub fn build_config(s: DesktopState) -> tc_config.AppConfig {
+    let cfg = if (s.config_store_active) {
+        s.loaded_config.config.clone()
     } else {
-        tc_config.default_go_config()
+        tc_config.default_app_config()
     }
     let base = cfg.clone()
 
@@ -1328,19 +1356,17 @@ pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
     cfg.update.check_on_startup = s.update_check_on_startup
     cfg.update.skipped_version = s.update_skipped_version.clone()
 
-    // Audio (spatial_audio intentionally untouched per BD11!)
+    // Audio (spatial_audio preserved automatically from base!)
     cfg.audio.volume = std.num.clamp<f32>(s.volume, 0.0, 1.0)
-    if (s.go_audio_dirty) {
-        cfg.audio.outputs = s.audio_outputs.clone()
-        cfg.audio.device_name = s.selected_sink.clone()
-        cfg.audio.mic_device_name = s.selected_mic.clone()
-        cfg.audio.mic_gate_mode = match (s.vad_mode_idx) { 1u64 => "duck", 2u64 => "pause", _ => "off" }
-        cfg.audio.mic_threshold_db = s.vad_threshold_db
-        cfg.audio.mic_duck_level = s.vad_duck_level
-        cfg.audio.mic_release_ms = s.vad_hangover_ms.to_i64()
-        cfg.audio.obs_mic_mute_sync_enabled = s.obs_mic_sync_enabled
-        cfg.audio.obs_mic_mute_sync_input = s.obs_mic_input.clone()
-    }
+    cfg.audio.outputs = s.audio_outputs.clone()
+    cfg.audio.device_name = s.selected_sink.clone()
+    cfg.audio.mic_device_name = s.selected_mic.clone()
+    cfg.audio.mic_gate_mode = match (s.vad_mode_idx) { 1u64 => "duck", 2u64 => "pause", _ => "off" }
+    cfg.audio.mic_threshold_db = s.vad_threshold_db
+    cfg.audio.mic_duck_level = s.vad_duck_level
+    cfg.audio.mic_release_ms = s.vad_hangover_ms.to_i64()
+    cfg.audio.obs_mic_mute_sync_enabled = s.obs_mic_sync_enabled
+    cfg.audio.obs_mic_mute_sync_input = s.obs_mic_input.clone()
 
     // TTS
     cfg.tts.enabled = s.tts_enabled
@@ -1354,16 +1380,14 @@ pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
     cfg.tts.alert_sound_path = s.alert_sound_path.clone()
     cfg.tts.alert_cooldown_ms = s.alert_cooldown_ms
     cfg.tts.preset = s.hardware_preset_id.clone()
-    if (s.go_tts_dirty) {
-        cfg.tts.enabled_models = s.tts_enabled_models.clone()
-        cfg.tts.model_path = s.tts_model_path.clone()
-        cfg.tts.num_threads = s.tts_num_threads
-        cfg.tts.use_gpu = s.tts_use_gpu
-        cfg.tts.kokoro_compute_mode = s.kokoro_compute_mode.clone()
-        cfg.tts.max_clause_words = s.tts_max_clause_words
-        cfg.tts.idle_unload_minutes = s.tts_idle_unload_min
-        cfg.tts.custom_blends = remote_blends_to_go(s.custom_blends.view_of())
-    }
+    cfg.tts.enabled_models = s.tts_enabled_models.clone()
+    cfg.tts.model_path = s.tts_model_path.clone()
+    cfg.tts.num_threads = s.tts_num_threads
+    cfg.tts.use_gpu = s.tts_use_gpu
+    cfg.tts.kokoro_compute_mode = s.kokoro_compute_mode.clone()
+    cfg.tts.max_clause_words = s.tts_max_clause_words
+    cfg.tts.idle_unload_minutes = s.tts_idle_unload_min
+    cfg.tts.custom_blends = remote_blends_to_go(s.custom_blends.view_of())
 
     // Safety / Queue / Bots / Global Chat Rules
     cfg.safety.panic_hotkey = s.hotkey_panic.clone()
@@ -1423,11 +1447,9 @@ pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
     if (s.log_use_chat_overlay_style != base.logging.effective_use_chat_overlay_style()) {
         cfg.logging.use_chat_overlay_style = .Some(s.log_use_chat_overlay_style)
     }
-    if (s.go_live_logs_dirty) {
-        let llps: Vec<tc_config.GoLiveLogPreset> = []
-        for p in s.live_log_presets { llps.push(ws_live_log_to_go(p)) }
-        cfg.logging.live_logs = llps
-    }
+    let llps: Vec<tc_config.GoLiveLogPreset> = []
+    for p in s.live_log_presets { llps.push(ws_live_log_to_go(p)) }
+    cfg.logging.live_logs = llps
 
     // WebSocket / Overlays (never write plaintext auth_token)
     cfg.websocket.enabled = s.control_api_enabled
@@ -1442,13 +1464,8 @@ pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
     cfg.websocket.overlay_designer_enabled = s.overlay_designer_enabled
     cfg.websocket.unified_overlay_width = s.unified_overlay_width
     cfg.websocket.unified_overlay_height = s.unified_overlay_height
-    if (s.go_overlay_styles_dirty) {
-        cfg.websocket.overlay_style_json = tc_ws.marshal_chat_tts_overlay_style_json(s.overlay_chat_tts_style)
-        cfg.websocket.overlay_custom_css = s.overlay_chat_tts_style.generate_css()
-    } else {
-        cfg.websocket.overlay_style_json = base.websocket.overlay_style_json.clone()
-        cfg.websocket.overlay_custom_css = base.websocket.overlay_custom_css.clone()
-    }
+    cfg.websocket.overlay_style_json = tc_ws.marshal_chat_tts_overlay_style_json(s.overlay_chat_tts_style)
+    cfg.websocket.overlay_custom_css = s.overlay_chat_tts_style.generate_css()
     cfg.websocket.chat_overlay_preset_id = s.chat_overlay_behavior.preset_id.clone()
     cfg.websocket.chat_overlay_show_summary = s.chat_overlay_behavior.show_summary
     cfg.websocket.chat_overlay_summary_position = s.chat_overlay_behavior.summary_position.clone()
@@ -1457,12 +1474,8 @@ pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
     cfg.websocket.chat_overlay_group_messages = s.chat_overlay_behavior.group_messages
     cfg.websocket.chat_overlay_show_tiktok_likes_counter = s.chat_overlay_behavior.show_tiktok_likes_counter
     cfg.websocket.chat_overlay_tiktok_likes_mode = s.chat_overlay_behavior.tiktok_likes_mode.clone()
-    if (s.go_unified_layout_dirty) {
-        cfg.websocket.unified_layout_json = tc_ws.marshal_unified_layout_json(s.unified_layout)
-    }
-    if (s.go_plugin_styles_dirty) {
-        cfg.websocket.plugin_overlay_styles = s.go_plugin_overlay_styles.clone()
-    }
+    cfg.websocket.unified_layout_json = tc_ws.marshal_unified_layout_json(s.unified_layout)
+    cfg.websocket.plugin_overlay_styles = ws_plugin_styles_to_app(s.plugin_overlay_styles, base.websocket.plugin_overlay_styles)
 
     // Remote (never write plaintext auth_token)
     cfg.remote.enabled = s.session.config.remote.enabled
@@ -1485,71 +1498,68 @@ pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
     let ls = lang_list()
     cfg.translation.target_lang = ls[s.target_lang_idx % ls.len()].clone()
     cfg.translation.api_key = ""
-    if (s.go_trans_dirty) {
-        let cleaned_provs: Vec<tc_config.GoTranslationProviderEntry> = []
-        for p in s.trans_providers {
-            let cp = p.clone()
-            cp.api_key = ""
-            cleaned_provs.push(cp)
-        }
-        cfg.translation.providers = cleaned_provs
+    let cleaned_provs: Vec<tc_config.GoTranslationProviderEntry> = []
+    for p in s.trans_providers {
+        let cp = p.clone()
+        cp.api_key = ""
+        cleaned_provs.push(cp)
     }
+    cfg.translation.providers = cleaned_provs
 
-    // Voice Detection & Subtitles (only overlay edited fields so .None vs .Some stays lossless)
-    if (s.go_stt_dirty) {
-        if (s.vd_enabled != (base.voice_detection.enabled ?? false)) {
-            cfg.voice_detection.enabled = .Some(s.vd_enabled)
-        }
-        cfg.voice_detection.wake_word = s.vd_wake_word.clone()
-        cfg.voice_detection.wake_window_sec = s.vd_wake_window_sec
-        if (s.vd_wake_sound_enabled != base.voice_detection.effective_wake_sound_enabled()) {
-            cfg.voice_detection.wake_sound_enabled = .Some(s.vd_wake_sound_enabled)
-        }
-        cfg.voice_detection.response_voice_id = s.vd_response_voice_id.clone()
-        cfg.voice_detection.response_speed = s.vd_response_speed
-        cfg.voice_detection.response_pitch = s.vd_response_pitch
-        cfg.voice_detection.response_output_id = s.vd_response_output_id.clone()
-
-        cfg.voice_subtitles.enabled = s.stt_enabled
-        cfg.voice_subtitles.model_family = s.stt_model_family.clone()
-        cfg.voice_subtitles.compute_device = s.stt_compute_device.clone()
-        cfg.voice_subtitles.use_gpu = s.stt_compute_device != "cpu"
-        cfg.voice_subtitles.num_threads = s.stt_cpu_threads
-        cfg.voice_subtitles.vad_threshold = s.stt_vad_threshold
-        cfg.voice_subtitles.max_speech_seconds = s.stt_max_speech_sec
-        cfg.voice_subtitles.min_silence_ms = stt_pause_ms_for_idx(s.stt_pause_idx)
-        if (s.stt_live_partials != (base.voice_subtitles.live_partials ?? true)) {
-            cfg.voice_subtitles.live_partials = .Some(s.stt_live_partials)
-        }
-        cfg.voice_subtitles.partial_mode = s.stt_partial_mode.clone()
-        cfg.voice_subtitles.partial_interval_ms = s.stt_partial_interval_ms
-        cfg.voice_subtitles.idle_unload_minutes = s.stt_idle_unload_min
-        cfg.voice_subtitles.target_languages = s.subtitle_target_langs.clone()
-        cfg.voice_subtitles.vocabulary_aliases = s.stt_vocab_aliases.clone()
-        if (s.stt_auto_seed_chatters != (base.voice_subtitles.auto_seed_chatters ?? true)) {
-            cfg.voice_subtitles.auto_seed_chatters = .Some(s.stt_auto_seed_chatters)
-        }
-        if (s.stt_auto_seed_voice_commands != (base.voice_subtitles.auto_seed_voice_commands ?? true)) {
-            cfg.voice_subtitles.auto_seed_voice_commands = .Some(s.stt_auto_seed_voice_commands)
-        }
-        cfg.voice_subtitles.rolling_prompt_context = s.stt_rolling_prompt_context
-        cfg.voice_subtitles.overlay_position = s.subtitle_overlay_position.clone()
-        cfg.voice_subtitles.overlay_align = s.subtitle_overlay_align.clone()
-        cfg.voice_subtitles.overlay_fade_seconds = s.subtitle_overlay_fade_seconds
-        cfg.voice_subtitles.overlay_scale = s.subtitle_overlay_scale
-        cfg.voice_subtitles.overlay_max_lines = s.subtitle_overlay_max_lines
-        cfg.voice_subtitles.overlay_custom_css = s.stt_overlay_custom_css.clone()
-        cfg.voice_subtitles.obs_mute_sync_enabled = s.stt_obs_mute_sync_enabled
-        cfg.voice_subtitles.obs_mute_sync_input = s.stt_obs_mute_sync_input.clone()
+    // Voice Detection & Subtitles (always serialized directly from state)
+    if (s.vd_enabled != (base.voice_detection.enabled ?? false)) {
+        cfg.voice_detection.enabled = .Some(s.vd_enabled)
     }
-    if (s.go_overlay_styles_dirty) {
-        cfg.voice_subtitles.overlay_style_json = tc_ws.marshal_subtitles_overlay_style_json(s.overlay_subtitles_style)
-        cfg.voice_subtitles.overlay_custom_css = s.overlay_subtitles_style.generate_css_with_theme(s.overlay_chat_tts_style)
+    cfg.voice_detection.wake_word = s.vd_wake_word.clone()
+    cfg.voice_detection.wake_window_sec = s.vd_wake_window_sec
+    if (s.vd_wake_sound_enabled != base.voice_detection.effective_wake_sound_enabled()) {
+        cfg.voice_detection.wake_sound_enabled = .Some(s.vd_wake_sound_enabled)
+    }
+    cfg.voice_detection.response_voice_id = s.vd_response_voice_id.clone()
+    cfg.voice_detection.response_speed = s.vd_response_speed
+    cfg.voice_detection.response_pitch = s.vd_response_pitch
+    cfg.voice_detection.response_output_id = s.vd_response_output_id.clone()
+
+    cfg.voice_subtitles.enabled = s.stt_enabled
+    cfg.voice_subtitles.model_family = s.stt_model_family.clone()
+    cfg.voice_subtitles.compute_device = s.stt_compute_device.clone()
+    cfg.voice_subtitles.use_gpu = s.stt_compute_device != "cpu"
+    cfg.voice_subtitles.num_threads = s.stt_cpu_threads
+    cfg.voice_subtitles.vad_threshold = s.stt_vad_threshold
+    cfg.voice_subtitles.max_speech_seconds = s.stt_max_speech_sec
+    cfg.voice_subtitles.min_silence_ms = stt_pause_ms_for_idx(s.stt_pause_idx)
+    if (s.stt_live_partials != (base.voice_subtitles.live_partials ?? true)) {
+        cfg.voice_subtitles.live_partials = .Some(s.stt_live_partials)
+    }
+    cfg.voice_subtitles.partial_mode = s.stt_partial_mode.clone()
+    cfg.voice_subtitles.partial_interval_ms = s.stt_partial_interval_ms
+    cfg.voice_subtitles.idle_unload_minutes = s.stt_idle_unload_min
+    cfg.voice_subtitles.target_languages = s.subtitle_target_langs.clone()
+    cfg.voice_subtitles.vocabulary_aliases = s.stt_vocab_aliases.clone()
+    if (s.stt_auto_seed_chatters != (base.voice_subtitles.auto_seed_chatters ?? true)) {
+        cfg.voice_subtitles.auto_seed_chatters = .Some(s.stt_auto_seed_chatters)
+    }
+    if (s.stt_auto_seed_voice_commands != (base.voice_subtitles.auto_seed_voice_commands ?? true)) {
+        cfg.voice_subtitles.auto_seed_voice_commands = .Some(s.stt_auto_seed_voice_commands)
+    }
+    cfg.voice_subtitles.rolling_prompt_context = s.stt_rolling_prompt_context
+    cfg.voice_subtitles.overlay_position = s.subtitle_overlay_position.clone()
+    cfg.voice_subtitles.overlay_align = s.subtitle_overlay_align.clone()
+    cfg.voice_subtitles.overlay_fade_seconds = s.subtitle_overlay_fade_seconds
+    cfg.voice_subtitles.overlay_scale = s.subtitle_overlay_scale
+    cfg.voice_subtitles.overlay_max_lines = s.subtitle_overlay_max_lines
+    cfg.voice_subtitles.obs_mute_sync_enabled = s.stt_obs_mute_sync_enabled
+    cfg.voice_subtitles.obs_mute_sync_input = s.stt_obs_mute_sync_input.clone()
+    cfg.voice_subtitles.overlay_style_json = tc_ws.marshal_subtitles_overlay_style_json(s.overlay_subtitles_style)
+    let base_sub_style = if (!base.voice_subtitles.overlay_style_json.trim().is_empty()) {
+        tc_ws.parse_subtitles_overlay_style_json(base.voice_subtitles.overlay_style_json.trim())
     } else {
-        cfg.voice_subtitles.overlay_style_json = base.voice_subtitles.overlay_style_json.clone()
-        if (!s.go_stt_dirty || s.stt_overlay_custom_css == base.voice_subtitles.overlay_custom_css) {
-            cfg.voice_subtitles.overlay_custom_css = base.voice_subtitles.overlay_custom_css.clone()
-        }
+        tc_ws.SubtitlesOverlayStyle {}
+    }
+    if (s.overlay_subtitles_style == base_sub_style && s.stt_overlay_custom_css != base.voice_subtitles.overlay_custom_css) {
+        cfg.voice_subtitles.overlay_custom_css = s.stt_overlay_custom_css.clone()
+    } else {
+        cfg.voice_subtitles.overlay_custom_css = s.overlay_subtitles_style.generate_css_with_theme(s.overlay_chat_tts_style)
     }
 
     // Plugins (preserve full GoTrustedNativePlugin fields, plugin_settings, approved_export_paths!)
@@ -1571,72 +1581,62 @@ pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
     cfg.plugins.plugin_settings = s.go_plugin_settings.clone()
     cfg.plugins.approved_export_paths = s.go_approved_export_paths.clone()
 
-    // Bot (preserve full 92-field sub-actions & metadata when untouched!)
+    // Bot (always serialized directly from state)
     cfg.bot.enabled = s.bot_enabled
-    if (s.go_bot_dirty) {
-        cfg.bot.obs.enabled = s.bot_obs_enabled
-        cfg.bot.obs.auto_reconnect = s.bot_obs_auto_reconnect
-        cfg.bot.obs.host = s.obs_host.clone()
-        cfg.bot.obs.port = s.obs_port.to_i64()
-        cfg.bot.streamerbot.server_enabled = s.sb_server_enabled
-        cfg.bot.streamerbot.dedicated_listener = s.sb_dedicated_listener
-        cfg.bot.streamerbot.debug_logging = s.sb_debug_logging
-        cfg.bot.streamerbot.server_host = s.sb_server_host.clone()
-        let sp = std.num.parse_i64(s.sb_server_port_text.trim()) ?? 8080
-        if (sp > 0 && sp <= 65535) { cfg.bot.streamerbot.server_port = sp }
-        cfg.bot.streamerbot.bridge_enabled = s.sb_ws_out_enabled
-        cfg.bot.streamerbot.bridge_auto_reconnect = s.sb_bridge_auto_reconnect
-        cfg.bot.streamerbot.bridge_forward_events = s.sb_bridge_forward_events
-        cfg.bot.streamerbot.bridge_host = s.sb_bridge_host.clone()
-        let bp = std.num.parse_i64(s.sb_bridge_port_text.trim()) ?? 8080
-        if (bp > 0 && bp <= 65535) { cfg.bot.streamerbot.bridge_port = bp }
-        cfg.bot.streamerbot.bridge_endpoint = if (s.sb_bridge_endpoint.trim().is_empty()) { "/" } else { s.sb_bridge_endpoint.clone() }
-        cfg.bot.streamerbot.allow_csharp_oauth_credentials = s.sb_allow_csharp_oauth
+    cfg.bot.obs.enabled = s.bot_obs_enabled
+    cfg.bot.obs.auto_reconnect = s.bot_obs_auto_reconnect
+    cfg.bot.obs.host = s.obs_host.clone()
+    cfg.bot.obs.port = s.obs_port.to_i64()
+    cfg.bot.streamerbot.server_enabled = s.sb_server_enabled
+    cfg.bot.streamerbot.dedicated_listener = s.sb_dedicated_listener
+    cfg.bot.streamerbot.debug_logging = s.sb_debug_logging
+    cfg.bot.streamerbot.server_host = s.sb_server_host.clone()
+    let sp = std.num.parse_i64(s.sb_server_port_text.trim()) ?? 8080
+    if (sp > 0 && sp <= 65535) { cfg.bot.streamerbot.server_port = sp }
+    cfg.bot.streamerbot.bridge_enabled = s.sb_ws_out_enabled
+    cfg.bot.streamerbot.bridge_auto_reconnect = s.sb_bridge_auto_reconnect
+    cfg.bot.streamerbot.bridge_forward_events = s.sb_bridge_forward_events
+    cfg.bot.streamerbot.bridge_host = s.sb_bridge_host.clone()
+    let bp = std.num.parse_i64(s.sb_bridge_port_text.trim()) ?? 8080
+    if (bp > 0 && bp <= 65535) { cfg.bot.streamerbot.bridge_port = bp }
+    cfg.bot.streamerbot.bridge_endpoint = if (s.sb_bridge_endpoint.trim().is_empty()) { "/" } else { s.sb_bridge_endpoint.clone() }
+    cfg.bot.streamerbot.allow_csharp_oauth_credentials = s.sb_allow_csharp_oauth
+    let out_actions: Vec<tc_config.GoBotActionDef> = []
+    for a in s.actions {
+        out_actions.push(action_item_to_go_def(a))
     }
-    if (s.go_bot_actions_dirty) {
-        let out_actions: Vec<tc_config.GoBotActionDef> = []
-        for a in s.actions {
-            out_actions.push(action_item_to_go_def(a))
-        }
-        cfg.bot.actions = out_actions
+    cfg.bot.actions = out_actions
+    cfg.bot.commands = s.go_commands.clone()
+    cfg.bot.voice_commands = s.go_voice_commands.clone()
+    cfg.bot.triggers = s.go_triggers.clone()
+    cfg.bot.timers = s.go_timers.clone()
+    cfg.bot.timer_min_gap_seconds = s.bot_timer_min_gap_sec
+    cfg.bot.queues = s.go_queues.clone()
+    cfg.bot.variables = s.go_variables.clone()
+    let out_cs: Vec<tc_config.GoBotCSharpScriptDef> = []
+    for sc in s.csharp_scripts {
+        out_cs.push(tc_config.GoBotCSharpScriptDef {
+            id: sc.id.clone()
+            name: sc.sub_action_name.clone()
+            action_id: sc.action_id.clone()
+            action_name: sc.action_name.clone()
+            code: sc.code.clone()
+            references: sc.references.clone()
+        })
     }
-    if (s.go_bot_tabs_dirty) {
-        cfg.bot.commands = s.go_commands.clone()
-        cfg.bot.voice_commands = s.go_voice_commands.clone()
-        cfg.bot.triggers = s.go_triggers.clone()
-        cfg.bot.timers = s.go_timers.clone()
-        cfg.bot.timer_min_gap_seconds = s.bot_timer_min_gap_sec
-        cfg.bot.queues = s.go_queues.clone()
-        cfg.bot.variables = s.go_variables.clone()
-        let out_cs: Vec<tc_config.GoBotCSharpScriptDef> = []
-        for sc in s.csharp_scripts {
-            out_cs.push(tc_config.GoBotCSharpScriptDef {
-                id: sc.id.clone()
-                name: sc.sub_action_name.clone()
-                action_id: sc.action_id.clone()
-                action_name: sc.action_name.clone()
-                code: sc.code.clone()
-                references: sc.references.clone()
-            })
-        }
-        cfg.bot.csharp_scripts = out_cs
-    }
+    cfg.bot.csharp_scripts = out_cs
 
-    // Viewers & Platforms (only rebuild when modified so accounts / extra keys stay 100% lossless!)
-    if (s.go_viewers_dirty) {
-        cfg.viewers = sync_viewers_to_go_map(s.viewers.view_of(), base.viewers)
-    }
-    if (s.go_platforms_dirty) {
-        cfg.global_notifications = s.global_notifications.clone()
-        cfg.platforms = sync_platforms_to_go_map(s.platforms.view_of(), s.global_notifications, base.platforms)
-    }
+    // Viewers & Platforms (always serialized directly from state)
+    cfg.viewers = sync_viewers_to_go_map(s.viewers.view_of(), base.viewers)
+    cfg.global_notifications = s.global_notifications.clone()
+    cfg.platforms = sync_platforms_to_go_map(s.platforms.view_of(), s.global_notifications, base.platforms)
 
     cfg
 }
 
-// Emits SaveGoConfig / SaveGoConfigSilent with hard parse-error write-guard.
-pub fn emit_save_go_config(mut s: DesktopState, silent: bool) {
-    if (s.loaded_go_config.load_error is .Some(err)) {
+// Emits SaveConfig / SaveConfigSilent with hard parse-error write-guard.
+pub fn emit_save_config(mut s: DesktopState, silent: bool) {
+    if (s.loaded_config.load_error is .Some(err)) {
         if (!silent) {
             toast(mut s, "Refusing to overwrite corrupt config.json: ${err}", true)
         }
@@ -1645,11 +1645,11 @@ pub fn emit_save_go_config(mut s: DesktopState, silent: bool) {
     if (!silent) {
         toast(mut s, "Saving config.json...", false)
     }
-    let cfg = build_go_config(s)
+    let cfg = build_config(s)
     if (silent) {
-        emit_cmd(mut s, .SaveGoConfigSilent(cfg))
+        emit_cmd(mut s, .SaveConfigSilent(cfg))
     } else {
-        emit_cmd(mut s, .SaveGoConfig(cfg))
+        emit_cmd(mut s, .SaveConfig(cfg))
     }
 }
 
@@ -2041,11 +2041,11 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
             mark_dirty(mut s); true
         }
         .SetPlatformEnabled(pi, en) => {
-            if (pi < s.platforms.len()) { s.platforms[pi].enabled = en; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            if (pi < s.platforms.len()) { s.platforms[pi].enabled = en; mark_dirty(mut s) }
             true
         }
         .TogglePlatformEnabled(pi) => {
-            if (pi < s.platforms.len()) { s.platforms[pi].enabled = !s.platforms[pi].enabled; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            if (pi < s.platforms.len()) { s.platforms[pi].enabled = !s.platforms[pi].enabled; mark_dirty(mut s) }
             true
         }
 
@@ -2134,7 +2134,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 s.new_audio_output_name = ""
                 s.new_audio_output_device = ""
                 s.new_audio_output_volume = 1.0
-                s.go_audio_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2145,7 +2144,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 s.audio_outputs[idx].device_id = device_id
                 s.audio_outputs[idx].device_name = device_name
                 s.audio_outputs[idx].volume = std.num.clamp<f32>(volume, 0.0, 1.0)
-                s.go_audio_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2157,7 +2155,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                     if (i != idx) { kept.push(s.audio_outputs[i].clone()) }
                 }
                 s.audio_outputs = kept
-                s.go_audio_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2167,7 +2164,7 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
         .SetAlertCooldownMs(v) => { s.alert_cooldown_ms = std.num.clamp<i64>(v.to_i64(), 0, 60000); mark_dirty(mut s); true }
         .ToggleTransPlayChime => { s.trans_play_chime = !s.trans_play_chime; mark_dirty(mut s); true }
         .SetTransChimeSoundPath(p) => { s.trans_chime_sound_path = p.trim(); mark_dirty(mut s); true }
-        .ToggleVdWakeSoundEnabled => { s.vd_wake_sound_enabled = !s.vd_wake_sound_enabled; s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .ToggleVdWakeSoundEnabled => { s.vd_wake_sound_enabled = !s.vd_wake_sound_enabled; mark_dirty(mut s); true }
 
         // TTS
         .SetTtsIdleTimeoutSec(v) => {
@@ -2176,21 +2173,19 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
             s.auto_idle_sec = sec
             mark_dirty(mut s); true
         }
-        .SetKokoroComputeMode(m) => { s.kokoro_compute_mode = m.trim(); s.go_tts_dirty = true; mark_dirty(mut s); true }
+        .SetKokoroComputeMode(m) => { s.kokoro_compute_mode = m.trim(); mark_dirty(mut s); true }
         .ToggleTtsEnabledModel(fam) => {
             s.tts_enabled_models = toggle_str_in_vec(s.tts_enabled_models.view_of(), normalize_go_tts_model_id_preserve(fam))
-            s.go_tts_dirty = true
             mark_dirty(mut s); true
         }
         .ToggleTtsUseGpu => {
             s.tts_use_gpu = !s.tts_use_gpu
-            s.go_tts_dirty = true
             mark_dirty(mut s); true
         }
-        .SetTtsNumThreads(v) => { s.tts_num_threads = std.num.clamp<i64>(v.to_i64(), 1, 32); s.go_tts_dirty = true; mark_dirty(mut s); true }
-        .SetTtsMaxClauseWords(v) => { s.tts_max_clause_words = std.num.clamp<i64>(v.to_i64(), 3, 60); s.go_tts_dirty = true; mark_dirty(mut s); true }
-        .SetTtsIdleUnloadMin(v) => { s.tts_idle_unload_min = std.num.clamp<i64>(v.to_i64(), 0, 180); s.go_tts_dirty = true; mark_dirty(mut s); true }
-        .SetTtsModelPath(p) => { s.tts_model_path = p.trim(); s.go_tts_dirty = true; mark_dirty(mut s); true }
+        .SetTtsNumThreads(v) => { s.tts_num_threads = std.num.clamp<i64>(v.to_i64(), 1, 32); mark_dirty(mut s); true }
+        .SetTtsMaxClauseWords(v) => { s.tts_max_clause_words = std.num.clamp<i64>(v.to_i64(), 3, 60); mark_dirty(mut s); true }
+        .SetTtsIdleUnloadMin(v) => { s.tts_idle_unload_min = std.num.clamp<i64>(v.to_i64(), 0, 180); mark_dirty(mut s); true }
+        .SetTtsModelPath(p) => { s.tts_model_path = p.trim(); mark_dirty(mut s); true }
         .UpdateCustomBlend { idx, name, family, gender, pitch, weight_b } => {
             if (idx < s.custom_blends.len()) {
                 s.custom_blends[idx].name = name
@@ -2198,25 +2193,24 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 s.custom_blends[idx].gender = gender
                 s.custom_blends[idx].pitch = tc_config.clamp_pitch_semitones(pitch)
                 s.custom_blends[idx].weight_b = std.num.clamp<f32>(weight_b, 0.0, 1.0)
-                s.go_tts_dirty = true
                 mark_dirty(mut s)
             }
             true
         }
 
         // Speech & Subtitles
-        .ToggleVdEnabled => { s.vd_enabled = !s.vd_enabled; s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetVdWakeWord(w) => { s.vd_wake_word = w.trim(); s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetVdWakeWindowSec(v) => { s.vd_wake_window_sec = std.num.clamp<i64>(v.to_i64(), 2, 30); s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetVdResponseVoiceId(vid) => { s.vd_response_voice_id = vid.trim(); s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetVdResponseSpeed(v) => { s.vd_response_speed = std.num.clamp<f32>(v, 0.0, 2.0); s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetVdResponsePitch(v) => { s.vd_response_pitch = tc_config.clamp_pitch_semitones(v); s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetVdResponseOutputId(oid) => { s.vd_response_output_id = oid.trim(); s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetSttMaxSpeechSec(v) => { s.stt_max_speech_sec = std.num.clamp<i64>(v.to_i64(), 3, 30); s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .ToggleSttLivePartials => { s.stt_live_partials = !s.stt_live_partials; s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetSttPartialMode(m) => { s.stt_partial_mode = m.trim(); s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetSttPartialIntervalMs(v) => { s.stt_partial_interval_ms = std.num.clamp<i64>(v.to_i64(), 350, 3000); s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetSttIdleUnloadMin(v) => { s.stt_idle_unload_min = std.num.clamp<i64>(v.to_i64(), 0, 180); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .ToggleVdEnabled => { s.vd_enabled = !s.vd_enabled; mark_dirty(mut s); true }
+        .SetVdWakeWord(w) => { s.vd_wake_word = w.trim(); mark_dirty(mut s); true }
+        .SetVdWakeWindowSec(v) => { s.vd_wake_window_sec = std.num.clamp<i64>(v.to_i64(), 2, 30); mark_dirty(mut s); true }
+        .SetVdResponseVoiceId(vid) => { s.vd_response_voice_id = vid.trim(); mark_dirty(mut s); true }
+        .SetVdResponseSpeed(v) => { s.vd_response_speed = std.num.clamp<f32>(v, 0.0, 2.0); mark_dirty(mut s); true }
+        .SetVdResponsePitch(v) => { s.vd_response_pitch = tc_config.clamp_pitch_semitones(v); mark_dirty(mut s); true }
+        .SetVdResponseOutputId(oid) => { s.vd_response_output_id = oid.trim(); mark_dirty(mut s); true }
+        .SetSttMaxSpeechSec(v) => { s.stt_max_speech_sec = std.num.clamp<i64>(v.to_i64(), 3, 30); mark_dirty(mut s); true }
+        .ToggleSttLivePartials => { s.stt_live_partials = !s.stt_live_partials; mark_dirty(mut s); true }
+        .SetSttPartialMode(m) => { s.stt_partial_mode = m.trim(); mark_dirty(mut s); true }
+        .SetSttPartialIntervalMs(v) => { s.stt_partial_interval_ms = std.num.clamp<i64>(v.to_i64(), 350, 3000); mark_dirty(mut s); true }
+        .SetSttIdleUnloadMin(v) => { s.stt_idle_unload_min = std.num.clamp<i64>(v.to_i64(), 0, 180); mark_dirty(mut s); true }
         .SetNewVocabAliasSpoken(w) => { s.new_vocab_alias_spoken = w; true }
         .SetNewVocabAliasCanonical(w) => { s.new_vocab_alias_canonical = w; true }
         .AddSttVocabAlias => {
@@ -2226,7 +2220,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 s.stt_vocab_aliases.push(tc_config.GoSTTVocabularyAlias { spoken: sp, canonical: cn })
                 s.new_vocab_alias_spoken = ""
                 s.new_vocab_alias_canonical = ""
-                s.go_stt_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2238,19 +2231,18 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                     if (i != idx) { kept.push(s.stt_vocab_aliases[i].clone()) }
                 }
                 s.stt_vocab_aliases = kept
-                s.go_stt_dirty = true
                 mark_dirty(mut s)
             }
             true
         }
-        .ToggleSttAutoSeedChatters => { s.stt_auto_seed_chatters = !s.stt_auto_seed_chatters; s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .ToggleSttAutoSeedVoiceCommands => { s.stt_auto_seed_voice_commands = !s.stt_auto_seed_voice_commands; s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .ToggleSttRollingPromptContext => { s.stt_rolling_prompt_context = !s.stt_rolling_prompt_context; s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetSubtitleOverlayPosition(pos) => { s.subtitle_overlay_position = if (pos == "top") { "top" } else { "bottom" }; s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetSubtitleOverlayAlign(al) => { s.subtitle_overlay_align = if (al == "left") { "left" } else { "center" }; s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetSubtitleOverlayFadeSec(v) => { s.subtitle_overlay_fade_seconds = std.num.clamp<i64>(v.to_i64(), -1, 120); s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetSubtitleOverlayScale(v) => { s.subtitle_overlay_scale = std.num.clamp<i64>(v.to_i64(), 50, 300); s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetSubtitleOverlayMaxLines(v) => { s.subtitle_overlay_max_lines = std.num.clamp<i64>(v.to_i64(), -1, 12); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .ToggleSttAutoSeedChatters => { s.stt_auto_seed_chatters = !s.stt_auto_seed_chatters; mark_dirty(mut s); true }
+        .ToggleSttAutoSeedVoiceCommands => { s.stt_auto_seed_voice_commands = !s.stt_auto_seed_voice_commands; mark_dirty(mut s); true }
+        .ToggleSttRollingPromptContext => { s.stt_rolling_prompt_context = !s.stt_rolling_prompt_context; mark_dirty(mut s); true }
+        .SetSubtitleOverlayPosition(pos) => { s.subtitle_overlay_position = if (pos == "top") { "top" } else { "bottom" }; mark_dirty(mut s); true }
+        .SetSubtitleOverlayAlign(al) => { s.subtitle_overlay_align = if (al == "left") { "left" } else { "center" }; mark_dirty(mut s); true }
+        .SetSubtitleOverlayFadeSec(v) => { s.subtitle_overlay_fade_seconds = std.num.clamp<i64>(v.to_i64(), -1, 120); mark_dirty(mut s); true }
+        .SetSubtitleOverlayScale(v) => { s.subtitle_overlay_scale = std.num.clamp<i64>(v.to_i64(), 50, 300); mark_dirty(mut s); true }
+        .SetSubtitleOverlayMaxLines(v) => { s.subtitle_overlay_max_lines = std.num.clamp<i64>(v.to_i64(), -1, 12); mark_dirty(mut s); true }
 
         // Translation
         .SetTransMinConfidence(v) => {
@@ -2280,7 +2272,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
             if (idx < s.trans_providers.len()) {
                 s.trans_providers[idx].enabled = !s.trans_providers[idx].enabled
                 sync_trans_provider_flags_from_list(mut s)
-                s.go_trans_dirty = true
                 emit_translate_providers(mut s)
                 mark_dirty(mut s)
             }
@@ -2291,7 +2282,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 let tmp = s.trans_providers[idx - 1u64].clone()
                 s.trans_providers[idx - 1u64] = s.trans_providers[idx].clone()
                 s.trans_providers[idx] = tmp
-                s.go_trans_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2301,7 +2291,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 let tmp = s.trans_providers[idx + 1u64].clone()
                 s.trans_providers[idx + 1u64] = s.trans_providers[idx].clone()
                 s.trans_providers[idx] = tmp
-                s.go_trans_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2314,19 +2303,19 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
 
         // Platforms (Twitch / YouTube / Kick / TikTok + Read Rules + Notifications + 18 D42 modes)
         .SetPlatformCustomRewardId(pi, rid) => {
-            if (pi < s.platforms.len()) { s.platforms[pi].custom_reward_id = rid.trim(); s.go_platforms_dirty = true; mark_dirty(mut s) }
+            if (pi < s.platforms.len()) { s.platforms[pi].custom_reward_id = rid.trim(); mark_dirty(mut s) }
             true
         }
         .TogglePlatformModCommands(pi) => {
-            if (pi < s.platforms.len()) { s.platforms[pi].mod_commands_enabled = !s.platforms[pi].mod_commands_enabled; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            if (pi < s.platforms.len()) { s.platforms[pi].mod_commands_enabled = !s.platforms[pi].mod_commands_enabled; mark_dirty(mut s) }
             true
         }
         .SetPlatformAccountName(pi, nm) => {
-            if (pi < s.platforms.len()) { s.platforms[pi].channel = nm; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            if (pi < s.platforms.len()) { s.platforms[pi].channel = nm; mark_dirty(mut s) }
             true
         }
         .TogglePlatformTikfinityOutbound(pi) => {
-            if (pi < s.platforms.len()) { s.platforms[pi].tikfinity_outbound_enabled = !s.platforms[pi].tikfinity_outbound_enabled; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            if (pi < s.platforms.len()) { s.platforms[pi].tikfinity_outbound_enabled = !s.platforms[pi].tikfinity_outbound_enabled; mark_dirty(mut s) }
             true
         }
         .ToggleRevealYoutubeOauth => { s.reveal_youtube_oauth = !s.reveal_youtube_oauth; true }
@@ -2346,7 +2335,7 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
             true
         }
         .TogglePlatformIgnorePrefixes(pi) => {
-            if (pi < s.platforms.len()) { s.platforms[pi].ignore_prefixes = !s.platforms[pi].ignore_prefixes; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            if (pi < s.platforms.len()) { s.platforms[pi].ignore_prefixes = !s.platforms[pi].ignore_prefixes; mark_dirty(mut s) }
             true
         }
         .SetPlatformIgnoredPrefixes(pi, raw) => {
@@ -2357,17 +2346,16 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                     if (!tr.is_empty()) { list.push(tr) }
                 }
                 s.platforms[pi].ignored_prefixes = list
-                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
             true
         }
         .TogglePlatformRoleGated(pi) => {
-            if (pi < s.platforms.len()) { s.platforms[pi].role_gated = !s.platforms[pi].role_gated; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            if (pi < s.platforms.len()) { s.platforms[pi].role_gated = !s.platforms[pi].role_gated; mark_dirty(mut s) }
             true
         }
         .TogglePlatformPaidOnly(pi) => {
-            if (pi < s.platforms.len()) { s.platforms[pi].paid_only = !s.platforms[pi].paid_only; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            if (pi < s.platforms.len()) { s.platforms[pi].paid_only = !s.platforms[pi].paid_only; mark_dirty(mut s) }
             true
         }
         .TogglePlatformRole(pi, role) => {
@@ -2380,13 +2368,12 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 }
                 let next = toggle_str_in_vec(cur.view_of(), norm_role)
                 s.platforms[pi].read_roles = std.text.join(next, ",")
-                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
             true
         }
         .SetPlatformMinFanClubLevel(pi, v) => {
-            if (pi < s.platforms.len()) { s.platforms[pi].min_fan_club_level = std.num.clamp<i64>(v.to_i64(), 0, 100); s.go_platforms_dirty = true; mark_dirty(mut s) }
+            if (pi < s.platforms.len()) { s.platforms[pi].min_fan_club_level = std.num.clamp<i64>(v.to_i64(), 0, 100); mark_dirty(mut s) }
             true
         }
         .BrowsePath { target, title, filter_kind, folder } => {
@@ -2401,42 +2388,36 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
             let n = if (s.global_notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
             n.enabled = enabled
             s.global_notifications.insert(event_key, n)
-            s.go_platforms_dirty = true
             mark_dirty(mut s); true
         }
         .SetGlobalNotifThreshold { event_key, threshold } => {
             let n = if (s.global_notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
             n.threshold = threshold
             s.global_notifications.insert(event_key, n)
-            s.go_platforms_dirty = true
             mark_dirty(mut s); true
         }
         .SetGlobalNotifVoice { event_key, voice } => {
             let n = if (s.global_notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
             n.voice = voice
             s.global_notifications.insert(event_key, n)
-            s.go_platforms_dirty = true
             mark_dirty(mut s); true
         }
         .SetGlobalNotifTemplate { event_key, template } => {
             let n = if (s.global_notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
             n.template = template
             s.global_notifications.insert(event_key, n)
-            s.go_platforms_dirty = true
             mark_dirty(mut s); true
         }
         .SetGlobalNotifPitch { event_key, pitch } => {
             let n = if (s.global_notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
             n.pitch = tc_config.clamp_pitch_semitones(pitch)
             s.global_notifications.insert(event_key, n)
-            s.go_platforms_dirty = true
             mark_dirty(mut s); true
         }
         .SetGlobalNotifSound { event_key, sound_file } => {
             let n = if (s.global_notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
             n.sound_file = sound_file
             s.global_notifications.insert(event_key, n)
-            s.go_platforms_dirty = true
             mark_dirty(mut s); true
         }
         .EnablePlatformNotifOverride { plat_idx, event_key } => {
@@ -2449,7 +2430,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 }
                 s.platforms[plat_idx].notifications.insert(event_key.clone(), seed)
                 let _ = s.platforms[plat_idx].notification_overrides.insert(event_key)
-                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2457,7 +2437,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
         .ResetPlatformNotifOverride { plat_idx, event_key } => {
             if (plat_idx < s.platforms.len()) {
                 let _ = s.platforms[plat_idx].notification_overrides.remove(event_key)
-                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2470,7 +2449,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 if (is_shared_notification_key(event_key)) {
                     let _ = s.platforms[plat_idx].notification_overrides.insert(event_key)
                 }
-                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2478,7 +2456,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
         .SetPlatformNotifThreshold { plat_idx, event_key, threshold } => {
             if (plat_idx < s.platforms.len()) {
                 set_platform_notif_threshold_synced(mut s.platforms[plat_idx], event_key, threshold)
-                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2486,7 +2463,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
         .SetPlatformNotifTemplate { plat_idx, event_key, template } => {
             if (plat_idx < s.platforms.len()) {
                 set_platform_notif_template_synced(mut s.platforms[plat_idx], event_key, template)
-                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2499,7 +2475,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 if (is_shared_notification_key(event_key)) {
                     let _ = s.platforms[plat_idx].notification_overrides.insert(event_key)
                 }
-                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2512,7 +2487,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 if (is_shared_notification_key(event_key)) {
                     let _ = s.platforms[plat_idx].notification_overrides.insert(event_key)
                 }
-                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2525,7 +2499,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 if (is_shared_notification_key(event_key)) {
                     let _ = s.platforms[plat_idx].notification_overrides.insert(event_key)
                 }
-                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -2533,7 +2506,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
         .SetPlatformOverrideField { plat_idx, field, val } => {
             if (plat_idx < s.platforms.len()) {
                 sync_platform_override_field(mut s.platforms[plat_idx], field, val)
-                s.go_platforms_dirty = true
                 sync_platform_rules_to_session(mut s)
                 mark_dirty(mut s)
             }
@@ -2544,7 +2516,6 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 let cur = get_platform_override_field(s.platforms[plat_idx], field)
                 let next = match (cur) { "" | "global" => "on", "on" => "off", _ => "" }
                 sync_platform_override_field(mut s.platforms[plat_idx], field, next)
-                s.go_platforms_dirty = true
                 sync_platform_rules_to_session(mut s)
                 mark_dirty(mut s)
             }
@@ -2685,18 +2656,18 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
             true
         }
 
-        .SetSttVadThreshold(v) => { s.stt_vad_threshold = std.num.clamp<f32>(v, 0.05, 0.95); s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetSttOverlayCustomCss(css) => { s.stt_overlay_custom_css = css; s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .ToggleSttObsMuteSync => { s.stt_obs_mute_sync_enabled = !s.stt_obs_mute_sync_enabled; s.go_stt_dirty = true; mark_dirty(mut s); true }
-        .SetSttObsMuteSyncInput(inp) => { s.stt_obs_mute_sync_input = inp.trim(); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetSttVadThreshold(v) => { s.stt_vad_threshold = std.num.clamp<f32>(v, 0.05, 0.95); mark_dirty(mut s); true }
+        .SetSttOverlayCustomCss(css) => { s.stt_overlay_custom_css = css; mark_dirty(mut s); true }
+        .ToggleSttObsMuteSync => { s.stt_obs_mute_sync_enabled = !s.stt_obs_mute_sync_enabled; mark_dirty(mut s); true }
+        .SetSttObsMuteSyncInput(inp) => { s.stt_obs_mute_sync_input = inp.trim(); mark_dirty(mut s); true }
         .SetLogChatScale(v) => { s.log_chat_scale = std.num.clamp<i64>(std.f64.round(v.to_f64()).to_i64(), 50, 300); mark_dirty(mut s); true }
         .SetLogChatScrollDirection(dir) => { s.log_chat_scroll_direction = dir.trim(); mark_dirty(mut s); true }
         .SetLogSummaryPosition(pos) => { s.log_summary_position = pos.trim(); mark_dirty(mut s); true }
         .ToggleLogAnimateEmotes => { s.log_animate_emotes = !s.log_animate_emotes; mark_dirty(mut s); true }
         .ToggleLogShowChatInput => { s.log_show_chat_input = !s.log_show_chat_input; mark_dirty(mut s); true }
         .ToggleLogGroupConsecutiveMessages => { s.log_group_consecutive_messages = !s.log_group_consecutive_messages; mark_dirty(mut s); true }
-        .ToggleBotObsEnabled => { s.bot_obs_enabled = !s.bot_obs_enabled; s.go_bot_dirty = true; mark_dirty(mut s); true }
-        .ToggleBotObsAutoReconnect => { s.bot_obs_auto_reconnect = !s.bot_obs_auto_reconnect; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .ToggleBotObsEnabled => { s.bot_obs_enabled = !s.bot_obs_enabled; mark_dirty(mut s); true }
+        .ToggleBotObsAutoReconnect => { s.bot_obs_auto_reconnect = !s.bot_obs_auto_reconnect; mark_dirty(mut s); true }
         _ => false
     }
 }

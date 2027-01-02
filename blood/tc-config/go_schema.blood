@@ -644,7 +644,7 @@ pub fn go_viewer_key(platform: str, id_or_name: str) -> str {
 
 // Complete exact mirror of Go pkg/config.Config (all 23 JSON top-level fields).
 @derive(std.Json, Eq, Show)
-pub struct GoConfig {
+pub struct AppConfig {
     pub version: i64 = GO_CURRENT_VERSION
     @std.Json(omit_empty)
     pub ui_scale: str = "1.0"
@@ -818,8 +818,8 @@ pub fn default_go_platforms() -> Map<str, GoPlatformConfig> {
     platforms
 }
 
-pub fn default_go_config() -> GoConfig {
-    GoConfig {
+pub fn default_app_config() -> AppConfig {
+    AppConfig {
         version: GO_CURRENT_VERSION
         ui_scale: "1.0"
         window_width: GO_DEFAULT_WINDOW_WIDTH
@@ -1558,7 +1558,7 @@ fn ensure_go_voice_family(voice_id: str, mut enabled_set: Set<str>, mut enabled_
 }
 
 // Mirrors Go pkg/config.migrate(cfg) so decoded configs normalize identically to Go.
-pub fn normalize_go_config(mut cfg: GoConfig) {
+pub fn normalize_go_config(mut cfg: AppConfig) {
     cfg.version = GO_CURRENT_VERSION
 
     if (cfg.tts.enabled_models.len() == 0) {

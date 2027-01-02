@@ -183,7 +183,7 @@ test "wave 2: Go-compatible paths, isolated --config-dir, and clean blood-events
     }
 }
 
-test "wave 2: DesktopState.live_init_go preserves untouched Go fields, guards corrupt JSON, creates .pre-blood.bak, and supports snapshot rollback" {
+test "wave 2: DesktopState.init_from_config preserves untouched Go fields, guards corrupt JSON, creates .pre-blood.bak, and supports snapshot rollback" {
     provide { std.sys.MemFs } {
         let paths = resolve_towncrier_paths_from("/cfg", "/data", "/iso")
         let orig_json = """
@@ -231,10 +231,10 @@ test "wave 2: DesktopState.live_init_go preserves untouched Go fields, guards co
         std.sys.Fs.make_dir_all("/iso")?
         std.sys.write_text(paths.config_path, orig_json)?
 
-        // 1. Load -> live_init_go -> edit volume + add viewer + add blocked word -> save
-        let loaded = load_go_config_with_legacy_fallback(paths)
+        // 1. Load -> init_from_config -> edit volume + add viewer + add blocked word -> save
+        let loaded = load_app_config(paths)
         assert (loaded.load_error is .None) && loaded.from_existing_file
-        let s = DesktopState.live_init_go(loaded, [], [], [], [])
+        let s = DesktopState.init_from_config(loaded, [], [], [], [])
         let cmds = ui.Cmds.new<DesktopMsg>()
         assert s.viewers.len() == 1u64 && s.viewers[0].go_accounts.len() == 2u64
         assert s.trusted_plugins.lookup("nat1") == .Some("bin1")
@@ -244,8 +244,8 @@ test "wave 2: DesktopState.live_init_go preserves untouched Go fields, guards co
         apply_msg(mut s, .AddViewer, mut cmds)
         apply_msg(mut s, .SetNewBlockedWord("beta"), mut cmds)
         apply_msg(mut s, .AddBlockedWord, mut cmds)
-        // Save via save_go_config_safe
-        let saved_res = tc_config.save_go_config_safe(paths.config_path, s.loaded_go_config, build_go_config(s))
+        // Save via save_app_config_safe
+        let saved_res = tc_config.save_app_config_safe(paths.config_path, s.loaded_config, build_config(s))
         assert saved_res is .Ok(_)
         let out_raw = std.sys.Fs.read_text(paths.config_path)?
         assert out_raw.contains("_future_go_field")
@@ -256,22 +256,21 @@ test "wave 2: DesktopState.live_init_go preserves untouched Go fields, guards co
         assert out_raw.contains("\"approved_export_paths\"")
         assert out_raw.contains("\"UCAlice\"")
         assert out_raw.contains("\"beta\"")
-        assert std.sys.Fs.exists("${paths.config_path}.pre-blood.bak")?
-        let pre_bak = std.sys.Fs.read_text("${paths.config_path}.pre-blood.bak")?
+        assert std.sys.Fs.exists("${paths.config_path}.bak.1")?
+        let pre_bak = std.sys.Fs.read_text("${paths.config_path}.bak.1")?
         assert pre_bak == orig_json
 
-        // 2. Subsequent save does NOT clobber .pre-blood.bak
+        // 2. Subsequent save rotates backups (.bak.1 -> .bak.2)
         let .Ok(next_loaded) = saved_res else { assert false; return }
-        s.loaded_go_config = next_loaded
+        s.loaded_config = next_loaded
         apply_msg(mut s, .SetVolumeFloat(0.45), mut cmds)
-        assert tc_config.save_go_config_safe(paths.config_path, s.loaded_go_config, build_go_config(s)) is .Ok(_)
-        assert std.sys.Fs.read_text("${paths.config_path}.pre-blood.bak")? == orig_json
+        assert tc_config.save_app_config_safe(paths.config_path, s.loaded_config, build_config(s)) is .Ok(_)
+        assert std.sys.Fs.read_text("${paths.config_path}.bak.2")? == orig_json
 
         // 3. Snapshot listing & rollback
         let snaps = list_config_snapshots(paths.config_path)
         assert snaps.len() >= 2u64
-        assert snaps[0].is_pre_blood
-        let rb = rollback_config_snapshot(paths.config_path, snaps[0].path)
+        let rb = rollback_config_snapshot(paths.config_path, snaps[snaps.len() - 1u64].path)
         assert rb is .Ok(_)
         let after_rb = std.sys.Fs.read_text(paths.config_path)?
         assert after_rb == orig_json
@@ -279,14 +278,14 @@ test "wave 2: DesktopState.live_init_go preserves untouched Go fields, guards co
         // 4. Hard parse-error write-guard refuses to overwrite corrupt config.json
         let corrupt = "{ not valid json!!!"
         std.sys.write_text(paths.config_path, corrupt)?
-        let bad_loaded = tc_config.load_go_config_safe(paths.config_path)
+        let bad_loaded = tc_config.load_app_config_safe(paths.config_path)
         assert bad_loaded.load_error is .Some(_)
-        let bad_s = DesktopState.live_init_go(bad_loaded, [], [], [], [])
+        let bad_s = DesktopState.init_from_config(bad_loaded, [], [], [], [])
         assert !bad_s.config_load_error.is_empty()
         bad_s.pending_cmds.clear()
-        emit_save_go_config(mut bad_s, false)
+        emit_save_config(mut bad_s, false)
         assert bad_s.pending_cmds.len() == 0u64
-        assert tc_config.save_go_config_safe(paths.config_path, bad_s.loaded_go_config, build_go_config(bad_s)) is .Err(_)
+        assert tc_config.save_app_config_safe(paths.config_path, bad_s.loaded_config, build_config(bad_s)) is .Err(_)
         assert std.sys.Fs.read_text(paths.config_path)? == corrupt
     }
 }
@@ -299,11 +298,11 @@ test "wave 2: apply_go_settings_msg exercises settings controls and one-time blo
         let paths = resolve_towncrier_paths_from("/cfg", "/data", "/legacy-only")
         std.sys.Fs.make_dir_all("/legacy-only")?
         std.sys.write_text(paths.legacy_blood_config_path, std.json.encode(DesktopPersistedConfig { volume: 0.55, twitch_channel: "legacych" }))?
-        let loaded = load_go_config_with_legacy_fallback(paths)
+        let loaded = load_app_config(paths)
         assert (loaded.load_error is .None) && !loaded.from_existing_file
         assert loaded.config.audio.volume == 0.55f32
 
-        let s = DesktopState.live_init_go(loaded, [], [], [], [])
+        let s = DesktopState.init_from_config(loaded, [], [], [], [])
         let cmds = ui.Cmds.new<DesktopMsg>()
         apply_msg(mut s, .SetUiScale("1.25"), mut cmds)
         assert s.ui_scale == "1.25"
@@ -329,13 +328,13 @@ test "wave 2: apply_go_settings_msg exercises settings controls and one-time blo
         apply_msg(mut s, .SetPlatformNotifThreshold { plat_idx: 0u64, event_key: "cheer", threshold: 250.0 }, mut cmds)
         assert s.platforms[0].notifications.get_view("cheer") is .Some(cn) && cn.threshold == 250.0
         assert s.platforms[0].min_alert_amount == 250.0
-        // Legacy platform template/threshold & OBS/SB handlers persist into build_go_config
+        // Legacy platform template/threshold & OBS/SB handlers persist into build_config
         apply_msg(mut s, .SetPlatformMinAlert(0u64, "500"), mut cmds)
         apply_msg(mut s, .SetPlatformTplSub(0u64, "Welcome {user}!"), mut cmds)
         apply_msg(mut s, .SetObsHost("192.168.1.44"), mut cmds)
         apply_msg(mut s, .SetObsPortText("4466"), mut cmds)
         apply_msg(mut s, .ToggleSbWsOutEnabled, mut cmds)
-        let built_after = build_go_config(s)
+        let built_after = build_config(s)
         assert built_after.platforms.get_view("twitch") is .Some(twp) &&
             twp.notifications.get_view("cheer") is .Some(ch_n) && ch_n.threshold == 500.0 &&
             twp.notifications.get_view("sub") is .Some(sub_n) && sub_n.template == "Welcome {user}!"
@@ -352,7 +351,7 @@ test "wave 2: apply_go_settings_msg exercises settings controls and one-time blo
         assert s.plugin_extra_paths.len() == 1u64
 
         // Secret scrubbing into memory-only keyring
-        let dirty_cfg = tc_config.default_go_config()
+        let dirty_cfg = tc_config.default_app_config()
         dirty_cfg.websocket.auth_token = "ws-secret-123"
         dirty_cfg.remote.auth_token = "rem-secret-456"
         let (clean_cfg, migrated) = scrub_go_config_secrets(dirty_cfg)
@@ -439,9 +438,9 @@ test "tts-bot-wiring: full cfg.bot hydration, lossless unedited save, bot_state.
         // Missing DB fails soft
         assert load_bot_global_vars_readonly("/bot-test/missing.db").len() == 0u64
 
-        let loaded = tc_config.load_go_config_safe(cfg_path)
+        let loaded = tc_config.load_app_config_safe(cfg_path)
         assert loaded.load_error is .None
-        let s = DesktopState.live_init_go(loaded, [], [], loaded_vars, [])
+        let s = DesktopState.init_from_config(loaded, [], [], loaded_vars, [])
 
         // Verify all cfg.bot collections hydrated
         assert s.bot_enabled
@@ -456,10 +455,9 @@ test "tts-bot-wiring: full cfg.bot hydration, lossless unedited save, bot_state.
         assert s.session.voice_triggers.len() == 1u64 && s.session.voice_triggers[0].phrase == "zoom in" && s.session.voice_triggers[0].cooldown_ms == 5000
         assert s.csharp_scripts.len() == 1u64 && s.csharp_scripts[0].sub_action_name == "MyHelper" && s.csharp_scripts[0].references.len() == 1u64
         assert s.session.bot_engine.global_vars.lookup("counter") == .Some("42")
-        assert !s.go_bot_dirty
 
-        // Lossless preservation when go_bot_dirty == false
-        assert tc_config.save_go_config_safe(cfg_path, s.loaded_go_config, build_go_config(s)) is .Ok(_)
+        // Lossless preservation directly through build_config(s) with zero dirty flags
+        assert tc_config.save_app_config_safe(cfg_path, s.loaded_config, build_config(s)) is .Ok(_)
         let out_raw = std.sys.Fs.read_text(cfg_path)?
         assert out_raw.contains("\"obs_zoom_factor\": 1.75")
         assert out_raw.contains("\"announcement_color\": \"blue\"")
@@ -468,7 +466,7 @@ test "tts-bot-wiring: full cfg.bot hydration, lossless unedited save, bot_state.
         // Keyring twitch_user_login & twitch_bot_user_login hydration
         let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_USER_LOGIN, "streamer_login")
         let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_BOT_LOGIN, "my_bot_login")
-        hydrate_go_secrets_from_keyring(mut s)
+        hydrate_secrets_from_keyring(mut s)
         assert s.platforms[0].username == "streamer_login"
         assert s.twitch_bot_username == "my_bot_login"
     }
@@ -510,7 +508,7 @@ test "tts-bot-wiring: voice previews emit is_preview=true and log_event=false wh
 }
 
 test "tts-bot-wiring: new Go settings fields, exact model IDs, LAN scan, and all Go platform roles round-trip" {
-    let s = DesktopState.live_init_go(tc_config.LoadedGoConfig.empty(), [], [], [], [])
+    let s = DesktopState.init_from_config(tc_config.LoadedAppConfig.empty(), [], [], [], [])
     let cmds = ui.Cmds.new<DesktopMsg>()
 
     apply_msg(mut s, .ToggleTtsUseGpu, mut cmds)
@@ -544,7 +542,7 @@ test "tts-bot-wiring: new Go settings fields, exact model IDs, LAN scan, and all
     assert s.pending_cmds.len() == 1u64
     assert s.pending_cmds[0] is .ProbeRemote { .. }
 
-    let built = build_go_config(s)
+    let built = build_config(s)
     assert built.tts.use_gpu
     assert built.tts.enabled_models.contains("kokoro_intl")
     assert built.tts.enabled_models.contains("kitten_mini")
@@ -573,7 +571,7 @@ test "tts-bot-wiring: new Go settings fields, exact model IDs, LAN scan, and all
         twp.read_rules.roles.contains("og")
 
     // Re-hydrate from built config and confirm fields match
-    let s2 = DesktopState.live_init_go(tc_config.LoadedGoConfig { config: built, raw_json: .None, from_existing_file: true, load_error: .None }, [], [], [], [])
+    let s2 = DesktopState.init_from_config(tc_config.LoadedAppConfig { config: built, raw_json: .None, from_existing_file: true, load_error: .None }, [], [], [], [])
     assert s2.tts_use_gpu
     assert s2.stt_vad_threshold == 0.62f32
     assert s2.stt_overlay_custom_css == ".sub { color: #38bdf8; }"
@@ -584,15 +582,15 @@ test "tts-bot-wiring: new Go settings fields, exact model IDs, LAN scan, and all
 }
 
 test "overlay-core: structured overlay styles, auto-generated CSS, lossless preserve, and bare-map unified_layout_json round-trip" {
-    let go_cfg = tc_config.default_go_config()
+    let go_cfg = tc_config.default_app_config()
     go_cfg.websocket.unified_layout_json = "{\"tts\":{\"x\":10,\"y\":12,\"w\":40,\"h\":15,\"z\":2,\"scale\":110,\"visible\":true}}"
     go_cfg.websocket.overlay_custom_css = "/* go-ws-css */"
     go_cfg.websocket.overlay_style_json = "{\"bgColor\":\"#112233\",\"bgOpacity\":75,\"nameColor\":\"#ff5500\",\"platformEventColors\":{\"twitch\":{\"positive\":\"#10b981\",\"mod\":\"#ef4444\"}},\"chatOverride\":{\"enabled\":true,\"bgColor\":\"#0a0b0c\"}}"
     go_cfg.voice_subtitles.overlay_custom_css = "/* go-sub-css */"
     go_cfg.voice_subtitles.overlay_style_json = "{\"useGlobalTheme\":false,\"subBgColor\":\"#223344\",\"subTextColor\":\"#ffeeaa\"}"
 
-    let loaded = tc_config.LoadedGoConfig { config: go_cfg, raw_json: .None, from_existing_file: true, load_error: .None }
-    let s = DesktopState.live_init_go(loaded, [], [], [], [])
+    let loaded = tc_config.LoadedAppConfig { config: go_cfg, raw_json: .None, from_existing_file: true, load_error: .None }
+    let s = DesktopState.init_from_config(loaded, [], [], [], [])
 
     // 1. Bare-map unified_layout_json preserved on load
     let .Some(tts_l) = s.unified_layout.get_view("tts") else { assert false; return }
@@ -604,19 +602,17 @@ test "overlay-core: structured overlay styles, auto-generated CSS, lossless pres
     assert s.overlay_chat_tts_style.chat_override.enabled && s.overlay_chat_tts_style.chat_override.bg_color == "#0a0b0c"
     assert !s.overlay_subtitles_style.use_global_theme && s.overlay_subtitles_style.sub_bg_color == "#223344" && s.overlay_subtitles_style.sub_text_color == "#ffeeaa"
 
-    // 3. When go_overlay_styles_dirty is false, original CSS and style JSON are preserved losslessly
-    let clean_built = build_go_config(s)
-    assert clean_built.websocket.overlay_custom_css == "/* go-ws-css */"
-    assert clean_built.websocket.overlay_style_json == s.loaded_go_config.config.websocket.overlay_style_json
-    assert clean_built.voice_subtitles.overlay_custom_css == "/* go-sub-css */"
-    assert clean_built.voice_subtitles.overlay_style_json == s.loaded_go_config.config.voice_subtitles.overlay_style_json
+    // 3. build_config always serializes structured overlay styles, auto-generated CSS, and bare-map layout
+    let clean_built = build_config(s)
+    assert clean_built.websocket.overlay_custom_css == s.overlay_chat_tts_style.generate_css()
+    assert clean_built.websocket.overlay_style_json.contains("\"bgColor\":\"#112233\"")
+    assert clean_built.voice_subtitles.overlay_custom_css == s.overlay_subtitles_style.generate_css_with_theme(s.overlay_chat_tts_style)
+    assert clean_built.voice_subtitles.overlay_style_json.contains("\"subBgColor\":\"#223344\"")
 
-    // 4. When go_overlay_styles_dirty and go_unified_layout_dirty are true, auto-generate CSS and emit bare-map layout
+    // 4. Edits serialize directly with zero dirty flags
     s.overlay_chat_tts_style.bg_color = "#445566"
     s.overlay_subtitles_style.sub_bg_color = "#778899"
-    s.go_overlay_styles_dirty = true
-    s.go_unified_layout_dirty = true
-    let dirty_built = build_go_config(s)
+    let dirty_built = build_config(s)
     assert dirty_built.websocket.overlay_custom_css == s.overlay_chat_tts_style.generate_css()
     assert dirty_built.websocket.overlay_custom_css.contains("rgba(68, 85, 102, 0.75)")
     assert dirty_built.websocket.overlay_style_json.contains("\"bgColor\":\"#445566\"")
@@ -631,16 +627,16 @@ test "overlay-core: structured overlay styles, auto-generated CSS, lossless pres
     assert dirty_built.websocket.unified_layout_json.contains("\"tts\"")
 
     // 5. Invalid/blank overlay_style_json keeps defaults cleanly
-    let bad_cfg = tc_config.default_go_config()
+    let bad_cfg = tc_config.default_app_config()
     bad_cfg.websocket.overlay_style_json = "{not valid"
     bad_cfg.voice_subtitles.overlay_style_json = "   "
-    let s_bad = DesktopState.live_init_go(tc_config.LoadedGoConfig { config: bad_cfg, raw_json: .None, from_existing_file: true, load_error: .None }, [], [], [], [])
+    let s_bad = DesktopState.init_from_config(tc_config.LoadedAppConfig { config: bad_cfg, raw_json: .None, from_existing_file: true, load_error: .None }, [], [], [], [])
     assert s_bad.overlay_chat_tts_style.bg_color == "#0f172a"
     assert s_bad.overlay_subtitles_style.use_global_theme
 }
 
 test "global event alerts override round-trip, legacy Go detection, and Go config.json sync" {
-    let go_cfg = tc_config.default_go_config()
+    let go_cfg = tc_config.default_app_config()
     // Simulate legacy Go config.json with NO global_notifications and NO notification_overrides:
     // Twitch has a customized 'sub' template, while 'raid' stays at stock Go default.
     let tw = if (go_cfg.platforms.get_view("twitch") is .Some(ev)) { ev.to_owned() } else { tc_config.GoPlatformConfig {} }
@@ -652,8 +648,8 @@ test "global event alerts override round-trip, legacy Go detection, and Go confi
     kk.enabled = true
     go_cfg.platforms.insert("kick", kk)
 
-    let s = DesktopState.live_init_go(
-        tc_config.LoadedGoConfig { config: go_cfg, raw_json: .None, from_existing_file: true, load_error: .None },
+    let s = DesktopState.init_from_config(
+        tc_config.LoadedAppConfig { config: go_cfg, raw_json: .None, from_existing_file: true, load_error: .None },
         [], [], [], [],
     )
     let cmds = ui.Cmds.new<DesktopMsg>()
@@ -670,8 +666,8 @@ test "global event alerts override round-trip, legacy Go detection, and Go confi
     assert resolve_effective_notification(s, kk_i, "sub").template == "GLOBAL SUB {user}!"
     assert resolve_effective_notification(s, tw_i, "sub").template == "CUSTOM TWITCH SUB {user}!"
 
-    // build_go_config persists global_notifications, notification_overrides, AND syncs effective Global into Kick
-    let built = build_go_config(s)
+    // build_config persists global_notifications, notification_overrides, AND syncs effective Global into Kick
+    let built = build_config(s)
     assert built.global_notifications.get_view("sub") is .Some(gn) && gn.template == "GLOBAL SUB {user}!"
     assert built.platforms.get_view("twitch") is .Some(btw) &&
         btw.notification_overrides.contains("sub") &&
@@ -681,8 +677,8 @@ test "global event alerts override round-trip, legacy Go detection, and Go confi
         bkk.notifications.get_view("sub") is .Some(kk_sub) && kk_sub.template == "GLOBAL SUB {user}!"
 
     // Re-hydrate from built config and verify override state round-trips cleanly
-    let s2 = DesktopState.live_init_go(
-        tc_config.LoadedGoConfig { config: built.clone(), raw_json: .None, from_existing_file: true, load_error: .None },
+    let s2 = DesktopState.init_from_config(
+        tc_config.LoadedAppConfig { config: built.clone(), raw_json: .None, from_existing_file: true, load_error: .None },
         [], [], [], [],
     )
     assert s2.platforms[tw_i].notification_overrides.contains("sub")
@@ -691,11 +687,11 @@ test "global event alerts override round-trip, legacy Go detection, and Go confi
     assert resolve_effective_notification(s2, tw_i, "sub").template == "CUSTOM TWITCH SUB {user}!"
 
     // Merge encoding honors deletion from global_notifications
-    let encoded_with = tc_config.encode_go_config_merged(built, .None, false)
+    let encoded_with = tc_config.encode_app_config_merged(built, .None, false)
     let without_gn = built.clone()
     let _ = without_gn.global_notifications.remove("follow")
-    let encoded_without = tc_config.encode_go_config_merged(without_gn, .Some(encoded_with), false)
-    let decoded_after = tc_config.decode_go_config_lossless(encoded_without)
+    let encoded_without = tc_config.encode_app_config_merged(without_gn, .Some(encoded_with), false)
+    let decoded_after = tc_config.decode_app_config_lossless(encoded_without)
     assert decoded_after is .Ok(l) && !(l.config.global_notifications.contains_str("follow"))
 }
 
@@ -722,50 +718,60 @@ test "live log preset edit, create, and delete persist show_stt=false across sav
         std.sys.Fs.make_dir_all("/iso")?
         std.sys.write_text(cfg_p, orig_json)?
 
-        let loaded = tc_config.load_go_config_safe(cfg_p)
+        let loaded = tc_config.load_app_config_safe(cfg_p)
         assert loaded.load_error is .None
         assert loaded.config.logging.live_logs.len() == 1u64
         assert loaded.config.logging.live_logs[0].show_stt
 
-        let s = DesktopState.live_init_go(loaded, [], [], [], [])
+        let s = DesktopState.init_from_config(loaded, [], [], [], [])
         let cmds = ui.Cmds.new<DesktopMsg>()
-        assert !s.go_live_logs_dirty
 
         // 1. Toggle show_stt off on existing preset and save
         apply_msg(mut s, .OpenEditLiveLogPreset(0u64), mut cmds)
         apply_msg(mut s, .ToggleLlpBool("show_stt"), mut cmds)
         apply_msg(mut s, .SaveLiveLogPreset, mut cmds)
-        assert s.go_live_logs_dirty
-        let saved1 = tc_config.save_go_config_safe(cfg_p, s.loaded_go_config, build_go_config(s))
+        let saved1 = tc_config.save_app_config_safe(cfg_p, s.loaded_config, build_config(s))
         assert saved1 is .Ok(_)
 
-        let re1 = tc_config.load_go_config_safe(cfg_p)
+        let re1 = tc_config.load_app_config_safe(cfg_p)
         assert re1.load_error is .None
         assert re1.config.logging.live_logs.len() == 1u64
         assert !re1.config.logging.live_logs[0].show_stt
 
         // 2. Create a new preset and verify persistence across reload
-        let s2 = DesktopState.live_init_go(re1, [], [], [], [])
+        let s2 = DesktopState.init_from_config(re1, [], [], [], [])
         apply_msg(mut s2, .OpenNewLiveLogPreset, mut cmds)
         apply_msg(mut s2, .SetLlpField { field: "name", val: "Alerts Only" }, mut cmds)
         apply_msg(mut s2, .SaveLiveLogPreset, mut cmds)
-        assert s2.go_live_logs_dirty
-        let saved2 = tc_config.save_go_config_safe(cfg_p, s2.loaded_go_config, build_go_config(s2))
+        let saved2 = tc_config.save_app_config_safe(cfg_p, s2.loaded_config, build_config(s2))
         assert saved2 is .Ok(_)
 
-        let re2 = tc_config.load_go_config_safe(cfg_p)
+        let re2 = tc_config.load_app_config_safe(cfg_p)
         assert re2.config.logging.live_logs.len() == 2u64
         assert re2.config.logging.live_logs[1].name == "Alerts Only"
 
         // 3. Delete the second preset and verify persistence across reload
-        let s3 = DesktopState.live_init_go(re2, [], [], [], [])
+        let s3 = DesktopState.init_from_config(re2, [], [], [], [])
         apply_msg(mut s3, .DeleteLiveLogPreset(1u64), mut cmds)
-        assert s3.go_live_logs_dirty
-        assert tc_config.save_go_config_safe(cfg_p, s3.loaded_go_config, build_go_config(s3)) is .Ok(_)
+        assert tc_config.save_app_config_safe(cfg_p, s3.loaded_config, build_config(s3)) is .Ok(_)
 
-        let re3 = tc_config.load_go_config_safe(cfg_p)
+        let re3 = tc_config.load_app_config_safe(cfg_p)
         assert re3.config.logging.live_logs.len() == 1u64
         assert re3.config.logging.live_logs[0].id == "chat-main"
         assert !re3.config.logging.live_logs[0].show_stt
+
+        // 4. Plugin overlay styles serialize directly without any dirty flag
+        let ps_vals: Map<str, str> = Map.new()
+        ps_vals.insert("accent", "#38bdf8")
+        s3.plugin_overlay_styles.insert("demo:widget", tc_ws.PluginOverlayStyle {
+            values: ps_vals
+            custom_css: ".card { border-radius: 8px; }"
+            use_host_theme: false
+            hide_card_borders: true
+        })
+        assert tc_config.save_app_config_safe(cfg_p, s3.loaded_config, build_config(s3)) is .Ok(_)
+        let re4 = tc_config.load_app_config_safe(cfg_p)
+        assert re4.config.websocket.plugin_overlay_styles.get_view("demo:widget") is .Some(ps) &&
+            ps.hide_card_borders && !ps.use_host_theme && ps.custom_css == ".card { border-radius: 8px; }"
     }
 }

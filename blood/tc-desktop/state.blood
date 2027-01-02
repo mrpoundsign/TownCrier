@@ -1592,18 +1592,9 @@ pub struct DesktopState {
     pub subtitle_target_langs: Vec<str> = ["en", "es", "ja"]
     pub hardware_preset_id: str = "fast_lean"
     // Wave 2: Lossless Go config.json bridge & full Go Settings state
-    pub go_config_active: bool = false
-    pub loaded_go_config: tc_config.LoadedGoConfig = tc_config.LoadedGoConfig.empty()
+    pub config_store_active: bool = false
+    pub loaded_config: tc_config.LoadedAppConfig = tc_config.LoadedAppConfig.empty()
     pub config_load_error: str = ""
-    pub go_audio_dirty: bool = false
-    pub go_tts_dirty: bool = false
-    pub go_stt_dirty: bool = false
-    pub go_trans_dirty: bool = false
-    pub go_viewers_dirty: bool = false
-    pub go_platforms_dirty: bool = false
-    pub go_bot_dirty: bool = false
-    pub go_bot_actions_dirty: bool = false
-    pub go_bot_tabs_dirty: bool = false
     // Lossless Go Bot entity lists synced alongside runtime engine state
     pub go_commands: Vec<tc_config.GoBotCommandDef> = []
     pub go_voice_commands: Vec<tc_config.GoBotVoiceCommandDef> = []
@@ -1656,10 +1647,6 @@ pub struct DesktopState {
     pub step_csharp_refs_text: str = ""
     pub step_csharp_lines: Vec<str> = []
     pub step_csharp_compile_status: str = ""
-    pub go_live_logs_dirty: bool = false
-    pub go_unified_layout_dirty: bool = false
-    pub go_overlay_styles_dirty: bool = false
-    pub go_plugin_styles_dirty: bool = false
     pub go_trusted_native: Map<str, tc_config.GoTrustedNativePlugin> = Map.new()
     pub go_plugin_settings: Map<str, Map<str, std.json.Value>> = Map.new()
     pub go_approved_export_paths: Map<str, Map<str, str>> = Map.new()
@@ -3756,7 +3743,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         }
     }
 
-    // Auto-upsert viewer into SQLite / GoConfig WITHOUT auto-pinning first-time viewers (voice = "")!
+    // Auto-upsert viewer into SQLite / AppConfig WITHOUT auto-pinning first-time viewers (voice = "")!
     let found_idx: Option<u64> = .None
     for i in 0..s.viewers.len() {
         if (std.text.ascii_lower_str(s.viewers[i].user) == std.text.ascii_lower_str(user)) {
@@ -3770,7 +3757,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         is_muted = s.viewers[vi].muted
         if (!av_url.is_empty()) { s.viewers[vi].avatar_url = av_url.clone() }
         if (!s.viewers[vi].voice.is_empty()) { voice_disp = s.viewers[vi].voice.clone() }
-        if (!s.go_config_active) {
+        if (!s.config_store_active) {
             emit_cmd(mut s, .UpsertViewer(s.viewers[vi].clone()))
         }
     } else {
@@ -3779,7 +3766,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
             pitch_st: 0, muted: false, messages: 1, avatar_url: av_url.clone()
         }
         s.viewers.push(new_vw.clone())
-        if (!s.go_config_active) {
+        if (!s.config_store_active) {
             emit_cmd(mut s, .UpsertViewer(new_vw))
         }
     }
@@ -4427,11 +4414,7 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
                     }
                 }
                 // Flush config synchronously BEFORE RescanPlugins so native trust pins aren't raced on disk
-                if (s.go_config_active) {
-                    emit_save_go_config(mut s, true)
-                } else {
-                    emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
-                }
+                emit_save_config(mut s, true)
                 emit_cmd(mut s, .RescanPlugins)
             }
             toast(mut s, detail, !ok)
@@ -4561,18 +4544,18 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         .ConfigSnapshotsLoaded(snaps) => {
             s.config_snapshots = snaps
         }
-        .GoConfigSavedRaw(raw_json) => {
-            s.loaded_go_config.raw_json = raw_json
-            s.loaded_go_config.from_existing_file = true
+        .ConfigSavedRaw(raw_json) => {
+            s.loaded_config.raw_json = raw_json
+            s.loaded_config.from_existing_file = true
         }
         .ConfigReloaded(ev_loaded) => {
-            apply_loaded_go_config(mut s, LoadedGoConfigEvent.into_loaded(ev_loaded))
+            apply_loaded_config(mut s, LoadedConfigEvent.into_loaded(ev_loaded))
             toast(mut s, "Reloaded config.json from snapshot.", false)
         }
         .BackupImported { ok, detail, reloaded_cfg } => {
             if (ok) {
                 if (reloaded_cfg is .Some(ev_loaded)) {
-                    apply_loaded_go_config(mut s, LoadedGoConfigEvent.into_loaded(ev_loaded))
+                    apply_loaded_config(mut s, LoadedConfigEvent.into_loaded(ev_loaded))
                 }
             }
             toast(mut s, detail, !ok)
@@ -4722,8 +4705,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     }
                     s.viewers = kept
                     s.editing_viewer_idx = .None
-                    s.go_viewers_dirty = true
-                    if (s.go_config_active) {
+                    if (s.config_store_active) {
                         mark_dirty(mut s)
                     } else {
                         emit_cmd(mut s, .DeleteViewer { platform: vw.platform, user: vw.user.clone() })
@@ -4857,11 +4839,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 }
                 if (s.config_save_ticks == 0) {
                     s.config_dirty = false
-                    if (s.go_config_active) {
-                        emit_save_go_config(mut s, true)
-                    } else {
-                        emit_cmd(mut s, .SaveConfigSilent(build_persisted_cfg(s)))
-                    }
+                    emit_save_config(mut s, true)
                 }
             }
             // Smooth studio LED meter release decay (instant attack happens on arrival).
@@ -4988,8 +4966,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
             let vw = ViewerRow { user: uname.clone(), platform: "Twitch", voice: "", pitch_st: 0, muted: false, messages: 0 }
             s.viewers.push(vw.clone())
-            s.go_viewers_dirty = true
-            if (!s.go_config_active) { emit_cmd(mut s, .UpsertViewer(vw)) }
+            if (!s.config_store_active) { emit_cmd(mut s, .UpsertViewer(vw)) }
             s.editing_viewer_idx = .Some(s.viewers.len() - 1)
         }
         .OpenModViewerModal { event_id, platform, user, user_id } => {
@@ -5005,8 +4982,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
             let vw = ViewerRow { user: user.clone(), platform: platform_label(platform), voice: "", pitch_st: 0, muted: false, messages: 0 }
             s.viewers.push(vw.clone())
-            s.go_viewers_dirty = true
-            if (!s.go_config_active) { emit_cmd(mut s, .UpsertViewer(vw)) }
+            if (!s.config_store_active) { emit_cmd(mut s, .UpsertViewer(vw)) }
             s.editing_viewer_idx = .Some(s.viewers.len() - 1)
         }
         .OpenPlatformSettings(pi) => {
@@ -5027,27 +5003,25 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .SetPlatformReadMode(pi, mode_idx) => {
             if (pi < s.platforms.len()) {
                 s.platforms[pi].read_mode = match (mode_idx) { 1u64 => "prefix", 2u64 => "roles", 3u64 => "paid", _ => "all" }
-                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
         }
-        .SetPlatformReadPrefix(pi, pfx) => { if (pi < s.platforms.len()) { s.platforms[pi].read_prefix = pfx; s.go_platforms_dirty = true; mark_dirty(mut s) } }
-        .SetPlatformSpeedOverride(pi, val) => { if (pi < s.platforms.len()) { s.platforms[pi].speed_override = std.num.clamp<f32>(val, 0.0, 2.0); s.go_platforms_dirty = true; sync_platform_rules_to_session(mut s); mark_dirty(mut s) } }
-        .SetPlatformPitchOverride(pi, val) => { if (pi < s.platforms.len()) { s.platforms[pi].pitch_override = std.num.clamp<f32>(val, -12.0, 12.0); s.go_platforms_dirty = true; mark_dirty(mut s) } }
+        .SetPlatformReadPrefix(pi, pfx) => { if (pi < s.platforms.len()) { s.platforms[pi].read_prefix = pfx; mark_dirty(mut s) } }
+        .SetPlatformSpeedOverride(pi, val) => { if (pi < s.platforms.len()) { s.platforms[pi].speed_override = std.num.clamp<f32>(val, 0.0, 2.0); sync_platform_rules_to_session(mut s); mark_dirty(mut s) } }
+        .SetPlatformPitchOverride(pi, val) => { if (pi < s.platforms.len()) { s.platforms[pi].pitch_override = std.num.clamp<f32>(val, -12.0, 12.0); mark_dirty(mut s) } }
         .SetPlatformMinAlert(pi, raw) => {
             if (pi < s.platforms.len()) {
                 let thr = std.num.parse_f64(raw.trim()) ?? 0.0
                 let k = platform_cheer_notif_key(s.platforms[pi])
                 set_platform_notif_threshold_synced(mut s.platforms[pi], k, thr)
-                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
         }
-        .SetPlatformVoiceOverride(pi, v) => { if (pi < s.platforms.len()) { s.platforms[pi].default_voice = v; s.go_platforms_dirty = true; sync_platform_rules_to_session(mut s); mark_dirty(mut s) } }
-        .SetPlatformTplSub(pi, t) => { if (pi < s.platforms.len()) { set_platform_notif_template_synced(mut s.platforms[pi], "sub", t); s.go_platforms_dirty = true; mark_dirty(mut s) } }
-        .SetPlatformTplCheer(pi, t) => { if (pi < s.platforms.len()) { let k = platform_cheer_notif_key(s.platforms[pi]); set_platform_notif_template_synced(mut s.platforms[pi], k, t); s.go_platforms_dirty = true; mark_dirty(mut s) } }
-        .SetPlatformTplRaid(pi, t) => { if (pi < s.platforms.len()) { set_platform_notif_template_synced(mut s.platforms[pi], "raid", t); s.go_platforms_dirty = true; mark_dirty(mut s) } }
-        .SetPlatformTplFollow(pi, t) => { if (pi < s.platforms.len()) { set_platform_notif_template_synced(mut s.platforms[pi], "follow", t); s.go_platforms_dirty = true; mark_dirty(mut s) } }
+        .SetPlatformVoiceOverride(pi, v) => { if (pi < s.platforms.len()) { s.platforms[pi].default_voice = v; sync_platform_rules_to_session(mut s); mark_dirty(mut s) } }
+        .SetPlatformTplSub(pi, t) => { if (pi < s.platforms.len()) { set_platform_notif_template_synced(mut s.platforms[pi], "sub", t); mark_dirty(mut s) } }
+        .SetPlatformTplCheer(pi, t) => { if (pi < s.platforms.len()) { let k = platform_cheer_notif_key(s.platforms[pi]); set_platform_notif_template_synced(mut s.platforms[pi], k, t); mark_dirty(mut s) } }
+        .SetPlatformTplRaid(pi, t) => { if (pi < s.platforms.len()) { set_platform_notif_template_synced(mut s.platforms[pi], "raid", t); mark_dirty(mut s) } }
+        .SetPlatformTplFollow(pi, t) => { if (pi < s.platforms.len()) { set_platform_notif_template_synced(mut s.platforms[pi], "follow", t); mark_dirty(mut s) } }
         .StartTwitchOAuth(is_bot) => {
             s.twitch_oauth_status = "Requesting Twitch device code..."
             emit_cmd(mut s, .StartTwitchDeviceOAuth { is_bot: is_bot })
@@ -5142,7 +5116,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .ToggleObsMicSync => {
             s.obs_mic_sync_enabled = !s.obs_mic_sync_enabled
-            s.go_audio_dirty = true
             if (!s.obs_mic_sync_enabled && s.mic_muted_by_obs) {
                 s.mic_muted_by_obs = false
                 s.mic_muted = false
@@ -5157,12 +5130,12 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .ToggleObsMicInputDd => { let next = !s.open_obs_mic_dd; close_all_dds(mut s); s.open_obs_mic_dd = next }
         .PickObsMicInput(i) => {
-            if (i < s.obs_inputs.len()) { s.obs_mic_input = s.obs_inputs[i].clone(); s.go_audio_dirty = true; mark_dirty(mut s) }
+            if (i < s.obs_inputs.len()) { s.obs_mic_input = s.obs_inputs[i].clone(); mark_dirty(mut s) }
             s.open_obs_mic_dd = false
         }
         .ToggleSttObsMicInputDd => { let next = !s.open_stt_obs_mic_dd; close_all_dds(mut s); s.open_stt_obs_mic_dd = next }
         .PickSttObsMicInput(i) => {
-            if (i < s.obs_inputs.len()) { s.stt_obs_mute_sync_input = s.obs_inputs[i].clone(); s.go_stt_dirty = true; mark_dirty(mut s) }
+            if (i < s.obs_inputs.len()) { s.stt_obs_mute_sync_input = s.obs_inputs[i].clone(); mark_dirty(mut s) }
             s.open_stt_obs_mic_dd = false
         }
         .ToggleBlendADd => { let next = !s.open_blend_a_dd; close_all_dds(mut s); s.open_blend_a_dd = next }
@@ -5192,7 +5165,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let dname = s.audio_sinks[dev_idx].clone()
                 s.audio_outputs[idx].device_id = dname.clone()
                 s.audio_outputs[idx].device_name = dname
-                s.go_audio_dirty = true
                 mark_dirty(mut s)
             }
             s.open_out_row_dd = .None
@@ -5267,8 +5239,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 } else {
                     let vw = ViewerRow { user: n.clone(), platform: pl.clone(), voice: active_default_voice(s), pitch_st: 0, muted: false, messages: 0 }
                     s.viewers.push(vw.clone())
-                    s.go_viewers_dirty = true
-                    if (s.go_config_active) {
+                    if (s.config_store_active) {
                         mark_dirty(mut s)
                     } else {
                         emit_cmd(mut s, .UpsertViewer(vw))
@@ -5284,40 +5255,34 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (i < s.viewers.len()) {
                 let opts = filtered_voices(s)
                 s.viewers[i].voice = cycle_from(opts.view_of(), s.viewers[i].voice, 1)
-                s.go_viewers_dirty = true
-                if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
+                if (s.config_store_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
             }
         }
         .PrevViewerVoice(i) => {
             if (i < s.viewers.len()) {
                 let opts = filtered_voices(s)
                 s.viewers[i].voice = cycle_from(opts.view_of(), s.viewers[i].voice, -1)
-                s.go_viewers_dirty = true
-                if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
+                if (s.config_store_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
             }
         }
         .SetViewerPitch(p) => {
             if (s.editing_viewer_idx is .Some(i)) {
                 if (i < s.viewers.len()) {
                     s.viewers[i].pitch_st = p.to_i32()
-                    s.go_viewers_dirty = true
-                    if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
+                    if (s.config_store_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
                 }
             }
         }
         .ToggleViewerMute(i) => {
             if (i < s.viewers.len()) {
                 s.viewers[i].muted = !s.viewers[i].muted
-                s.go_viewers_dirty = true
-                if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
+                if (s.config_store_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
             }
         }
         .SelectAction(i) => s.selected_action_idx = i
         .ToggleActionEnabled(i) => {
             if (i < s.actions.len()) {
                 s.actions[i].enabled = !s.actions[i].enabled
-                s.go_bot_actions_dirty = true
-                s.go_bot_dirty = true
                 sync_bot_engine_from_state(mut s)
                 mark_dirty(mut s)
             }
@@ -5330,8 +5295,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 }
                 s.actions = kept
                 s.selected_action_idx = 0
-                s.go_bot_actions_dirty = true
-                s.go_bot_dirty = true
                 sync_bot_engine_from_state(mut s)
                 mark_dirty(mut s)
                 toast(mut s, "Deleted action.", false)
@@ -5377,8 +5340,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (ai < s.actions.len() && si > 0 && si < s.actions[ai].sub_actions.len()) {
                 let _ = move_sub_action_at(mut s.actions[ai].sub_actions, [], si, -1)
                 sync_action_legacy_steps(mut s.actions[ai])
-                s.go_bot_actions_dirty = true
-                s.go_bot_dirty = true
                 sync_bot_engine_from_state(mut s)
                 mark_dirty(mut s)
             } else if (ai < s.actions.len() && si > 0 && si < s.actions[ai].steps.len()) {
@@ -5393,8 +5354,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (ai < s.actions.len() && si + 1 < s.actions[ai].sub_actions.len()) {
                 let _ = move_sub_action_at(mut s.actions[ai].sub_actions, [], si, 1)
                 sync_action_legacy_steps(mut s.actions[ai])
-                s.go_bot_actions_dirty = true
-                s.go_bot_dirty = true
                 sync_bot_engine_from_state(mut s)
                 mark_dirty(mut s)
             } else if (ai < s.actions.len() && si + 1 < s.actions[ai].steps.len()) {
@@ -5409,8 +5368,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (ai < s.actions.len() && si < s.actions[ai].sub_actions.len()) {
                 let _ = delete_sub_action_at(mut s.actions[ai].sub_actions, [], si)
                 sync_action_legacy_steps(mut s.actions[ai])
-                s.go_bot_actions_dirty = true
-                s.go_bot_dirty = true
                 sync_bot_engine_from_state(mut s)
                 mark_dirty(mut s)
             } else if (ai < s.actions.len() && si < s.actions[ai].steps.len()) {
@@ -5463,8 +5420,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     action_id: aid
                 })
                 sync_bot_commands_from_go(mut s)
-                s.go_bot_tabs_dirty = true
-                s.go_bot_dirty = true
                 s.new_cmd_trigger = ""
                 mark_dirty(mut s)
                 toast(mut s, "Added command ${trig}.", false)
@@ -5478,8 +5433,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 }
                 s.go_commands = kept
                 sync_bot_commands_from_go(mut s)
-                s.go_bot_tabs_dirty = true
-                s.go_bot_dirty = true
                 mark_dirty(mut s)
             } else if (i < s.session.bot_engine.commands.len()) {
                 let kept: Vec<tc_bot.CommandDef> = []
@@ -5505,8 +5458,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     action_id: aid
                 })
                 sync_bot_voice_commands_from_go(mut s)
-                s.go_bot_tabs_dirty = true
-                s.go_bot_dirty = true
                 s.new_voice_phrase = ""
                 mark_dirty(mut s)
                 toast(mut s, "Added voice trigger '${ph}'.", false)
@@ -5520,8 +5471,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 }
                 s.go_voice_commands = kept
                 sync_bot_voice_commands_from_go(mut s)
-                s.go_bot_tabs_dirty = true
-                s.go_bot_dirty = true
                 mark_dirty(mut s)
             } else if (i < s.session.voice_triggers.len()) {
                 let kept: Vec<tc_stt.VoiceTrigger> = []
@@ -5557,8 +5506,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     action_id: aid
                 })
                 sync_bot_timers_from_go(mut s)
-                s.go_bot_tabs_dirty = true
-                s.go_bot_dirty = true
                 s.new_timer_name = ""
                 mark_dirty(mut s)
                 toast(mut s, "Added timer '${nm}' (${sec}s).", false)
@@ -5568,8 +5515,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (i < s.go_timers.len()) {
                 s.go_timers[i].enabled = !s.go_timers[i].enabled
                 sync_bot_timers_from_go(mut s)
-                s.go_bot_tabs_dirty = true
-                s.go_bot_dirty = true
                 mark_dirty(mut s)
             } else if (i < s.timers.len()) {
                 s.timers[i].enabled = !s.timers[i].enabled
@@ -5585,8 +5530,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 }
                 s.go_timers = kept
                 sync_bot_timers_from_go(mut s)
-                s.go_bot_tabs_dirty = true
-                s.go_bot_dirty = true
                 mark_dirty(mut s)
             } else if (i < s.timers.len()) {
                 let kept: Vec<TimerItem> = []
@@ -5715,7 +5658,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 s.platforms[pi].default_voice = ""
                 s.platforms[pi].speed_override = 0.0
                 s.platforms[pi].pitch_override = 0.0
-                s.go_platforms_dirty = true
                 sync_platform_rules_to_session(mut s)
                 mark_dirty(mut s)
                 toast(mut s, "Reset ${s.platforms[pi].label} overrides to Global defaults.", false)
@@ -5730,7 +5672,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .ToggleStripAscii => s.session.config.safety.filter_ascii_art = !s.session.config.safety.filter_ascii_art
         .SetMaxDupWords(v) => s.max_dup_words = std.num.clamp(v, 0.0, 5.0)
         .SetCoalesceSec(v) => s.coalesce_sec = std.num.clamp(v, 0.0, 60.0)
-        .SetPlatformChannel(i, ch) => { if (i < s.platforms.len()) { s.platforms[i].channel = ch; s.go_platforms_dirty = true; mark_dirty(mut s) } }
+        .SetPlatformChannel(i, ch) => { if (i < s.platforms.len()) { s.platforms[i].channel = ch; mark_dirty(mut s) } }
         .SetPlatformUsername(i, u) => { if (i < s.platforms.len()) { s.platforms[i].username = u } }
         .SetPlatformOauth(i, tok) => {
             if (i < s.platforms.len()) {
@@ -5783,15 +5725,14 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 }
             }
         }
-        .TogglePlatformNames(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_names = !s.platforms[i].speak_names; s.platforms[i].speak_names_mode = if (s.platforms[i].speak_names) { "on" } else { "off" }; s.go_platforms_dirty = true; mark_dirty(mut s) } }
-        .TogglePlatformEmotes(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_emotes = !s.platforms[i].speak_emotes; s.platforms[i].speak_emotes_mode = if (s.platforms[i].speak_emotes) { "on" } else { "off" }; s.go_platforms_dirty = true; mark_dirty(mut s) } }
-        .TogglePlatformTag(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_platform = !s.platforms[i].speak_platform; s.platforms[i].speak_platform_mode = if (s.platforms[i].speak_platform) { "on" } else { "off" }; s.go_platforms_dirty = true; mark_dirty(mut s) } }
+        .TogglePlatformNames(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_names = !s.platforms[i].speak_names; s.platforms[i].speak_names_mode = if (s.platforms[i].speak_names) { "on" } else { "off" }; mark_dirty(mut s) } }
+        .TogglePlatformEmotes(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_emotes = !s.platforms[i].speak_emotes; s.platforms[i].speak_emotes_mode = if (s.platforms[i].speak_emotes) { "on" } else { "off" }; mark_dirty(mut s) } }
+        .TogglePlatformTag(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_platform = !s.platforms[i].speak_platform; s.platforms[i].speak_platform_mode = if (s.platforms[i].speak_platform) { "on" } else { "off" }; mark_dirty(mut s) } }
         .CyclePlatformNamesMode(i) => {
             if (i < s.platforms.len()) {
                 let next = cycle_d42_mode(s.platforms[i].speak_names_mode)
                 s.platforms[i].speak_names_mode = next.clone()
                 if (next == "on") { s.platforms[i].speak_names = true } else if (next == "off") { s.platforms[i].speak_names = false }
-                s.go_platforms_dirty = true
                 sync_platform_rules_to_session(mut s)
                 mark_dirty(mut s)
             }
@@ -5801,7 +5742,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let next = cycle_d42_mode(s.platforms[i].speak_emotes_mode)
                 s.platforms[i].speak_emotes_mode = next.clone()
                 if (next == "on") { s.platforms[i].speak_emotes = true } else if (next == "off") { s.platforms[i].speak_emotes = false }
-                s.go_platforms_dirty = true
                 sync_platform_rules_to_session(mut s)
                 mark_dirty(mut s)
             }
@@ -5811,7 +5751,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let next = cycle_d42_mode(s.platforms[i].speak_platform_mode)
                 s.platforms[i].speak_platform_mode = next.clone()
                 if (next == "on") { s.platforms[i].speak_platform = true } else if (next == "off") { s.platforms[i].speak_platform = false }
-                s.go_platforms_dirty = true
                 sync_platform_rules_to_session(mut s)
                 mark_dirty(mut s)
             }
@@ -5872,7 +5811,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 voice_a: va, voice_b: vb, weight_b: s.blend_ratio
             })
             s.new_blend_name = ""
-            s.go_tts_dirty = true
             mark_dirty(mut s)
             emit_cmd(mut s, .SyncRemoteModels { tts_models: ["kokoro"], custom_blends: s.custom_blends.clone() })
             toast(mut s, "Saved custom blend '${label}'!", false)
@@ -5884,7 +5822,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     if (j != i) { kept.push(s.custom_blends[j].clone()) }
                 }
                 s.custom_blends = kept
-                s.go_tts_dirty = true
                 mark_dirty(mut s)
             }
         }
@@ -5920,20 +5857,17 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .PickSttModelFamily(i) => {
             let fams = stt_family_ids()
             s.stt_model_family = fams[i % fams.len()].clone()
-            s.go_stt_dirty = true
             emit_stt_local_cfg(mut s)
             mark_dirty(mut s)
         }
         .PickSttComputeDevice(i) => {
             let devs = stt_compute_ids()
             s.stt_compute_device = devs[i % devs.len()].clone()
-            s.go_stt_dirty = true
             emit_stt_local_cfg(mut s)
             mark_dirty(mut s)
         }
         .SetSttCpuThreads(v) => {
             s.stt_cpu_threads = std.num.clamp<i64>(v.to_i64(), 0, 16)
-            s.go_stt_dirty = true
             emit_stt_local_cfg(mut s)
             mark_dirty(mut s)
         }
@@ -5942,16 +5876,16 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             emit_stt_local_cfg(mut s)
             mark_dirty(mut s)
         }
-        .ToggleTransUseLan => { s.trans_use_lan = !s.trans_use_lan; s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .ToggleTransUseOllama => { s.trans_use_ollama = !s.trans_use_ollama; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .ToggleTransUseDeepl => { s.trans_use_deepl = !s.trans_use_deepl; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .ToggleTransUseGoogle => { s.trans_use_google = !s.trans_use_google; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .ToggleTransUseLibre => { s.trans_use_libre = !s.trans_use_libre; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .ToggleTransUseMyMemory => { s.trans_use_mymemory = !s.trans_use_mymemory; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .SetTransOllamaUrl(u) => { s.trans_ollama_url = u; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .SetTransOllamaModel(m) => { s.trans_ollama_model = m; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .SetTransLibreUrl(u) => { s.trans_libre_url = u; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .SetTransMyMemoryEmail(e) => { s.trans_mymemory_email = e; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseLan => { s.trans_use_lan = !s.trans_use_lan; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseOllama => { s.trans_use_ollama = !s.trans_use_ollama; sync_list_from_trans_provider_flags(mut s); emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseDeepl => { s.trans_use_deepl = !s.trans_use_deepl; sync_list_from_trans_provider_flags(mut s); emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseGoogle => { s.trans_use_google = !s.trans_use_google; sync_list_from_trans_provider_flags(mut s); emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseLibre => { s.trans_use_libre = !s.trans_use_libre; sync_list_from_trans_provider_flags(mut s); emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseMyMemory => { s.trans_use_mymemory = !s.trans_use_mymemory; sync_list_from_trans_provider_flags(mut s); emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetTransOllamaUrl(u) => { s.trans_ollama_url = u; sync_list_from_trans_provider_flags(mut s); emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetTransOllamaModel(m) => { s.trans_ollama_model = m; sync_list_from_trans_provider_flags(mut s); emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetTransLibreUrl(u) => { s.trans_libre_url = u; sync_list_from_trans_provider_flags(mut s); emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetTransMyMemoryEmail(e) => { s.trans_mymemory_email = e; sync_list_from_trans_provider_flags(mut s); emit_translate_providers(mut s); mark_dirty(mut s) }
         .SetDeeplApiKey(k) => {
             s.deepl_api_key = k.clone()
             if (!k.is_empty()) { s.reveal_deepl_key = true }
@@ -6051,32 +5985,27 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .SetSpatialAmbience(_v) => ()
         .PickVadMode(i) => {
             s.vad_mode_idx = i
-            s.go_audio_dirty = true
             emit_cmd(mut s, .UpdateVadConfig { mode_idx: i, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
             mark_dirty(mut s)
         }
         .SetVadThreshold(v) => {
             s.vad_threshold = std.num.clamp(v, 0.01, 0.30)
             s.vad_threshold_db = std.num.clamp<f32>(tc_stt.linear_to_dbfs(s.vad_threshold), -55.0, -10.0)
-            s.go_audio_dirty = true
             emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
             mark_dirty(mut s)
         }
         .SetVadThresholdDb(db) => {
             s.vad_threshold_db = std.num.clamp<f32>(db, -55.0, -10.0)
-            s.go_audio_dirty = true
             emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
             mark_dirty(mut s)
         }
         .SetVadDuckLevel(lvl) => {
             s.vad_duck_level = std.num.clamp<f32>(lvl, 0.05, 0.80)
-            s.go_audio_dirty = true
             emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
             mark_dirty(mut s)
         }
         .SetVadHangover(v) => {
             s.vad_hangover_ms = std.num.clamp<f32>(v, 100.0, 2000.0)
-            s.go_audio_dirty = true
             emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
             mark_dirty(mut s)
         }
@@ -6242,7 +6171,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             s.unified_overlay_height = nh
             s.unified_w_input = "${nw}"
             s.unified_h_input = "${nh}"
-            s.go_unified_layout_dirty = true
             mark_dirty(mut s)
             toast(mut s, "Unified canvas set to ${nw}x${nh}.", false)
         }
@@ -6253,7 +6181,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             s.unified_w_input = "1920"
             s.unified_h_input = "1080"
             s.unified_layout = tc_ws.default_unified_layout(s.plugin_overlay_widgets.view_of())
-            s.go_unified_layout_dirty = true
             mark_dirty(mut s)
             toast(mut s, "Reset Unified Canvas layout to 1920x1080 default.", false)
         }
@@ -6269,14 +6196,12 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 s.stage_drag_key = ""
                 s.stage_snapped_cx = false
                 s.stage_snapped_cy = false
-                s.go_unified_layout_dirty = true
                 mark_dirty(mut s)
             }
         }
         .SelectOverlayLayer(k) => s.stage_selected_key = k
         .MoveOverlayLayerZ { key, delta } => {
             move_overlay_layer_z(mut s, key, delta)
-            s.go_unified_layout_dirty = true
             mark_dirty(mut s)
         }
         .ToggleOverlayLayerVisible(k) => {
@@ -6284,7 +6209,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let next = r.to_owned()
                 next.visible = !next.visible
                 s.unified_layout.insert(k, next)
-                s.go_unified_layout_dirty = true
                 mark_dirty(mut s)
             }
         }
@@ -6293,7 +6217,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let next = r.to_owned()
                 next.scale = std.num.clamp<i64>(std.f64.round(scale.to_f64()).to_i64(), 50, 200)
                 s.unified_layout.insert(key, next)
-                s.go_unified_layout_dirty = true
                 mark_dirty(mut s)
             }
         }
@@ -6307,7 +6230,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 next.x = tc_ws.clamp_f64_safe(next.x, 0.0, 100.0 - next.w)
                 next.y = tc_ws.clamp_f64_safe(next.y, 0.0, 100.0 - next.h)
                 s.unified_layout.insert(key, next)
-                s.go_unified_layout_dirty = true
                 mark_dirty(mut s)
             }
         }
@@ -6320,7 +6242,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 else if (field == "w") { next.w = tc_ws.clamp_f64_safe(fv, 10.0, 100.0 - next.x) }
                 else if (field == "h") { next.h = tc_ws.clamp_f64_safe(fv, 8.0, 100.0 - next.y) }
                 s.unified_layout.insert(key, next)
-                s.go_unified_layout_dirty = true
                 mark_dirty(mut s)
             }
         }
@@ -6336,25 +6257,21 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .SetOverlayStyleColor { field, hex } => {
             apply_overlay_style_color(mut s, field, hex)
-            s.go_overlay_styles_dirty = true
             mark_dirty(mut s)
         }
         .SetOverlayStyleNum { field, val } => {
             apply_overlay_style_num(mut s, field, val.to_f64())
-            s.go_overlay_styles_dirty = true
             mark_dirty(mut s)
         }
         .ToggleOverlayStyleBool(field) => {
             if (field != "noop") {
                 apply_overlay_style_bool(mut s, field)
-                s.go_overlay_styles_dirty = true
                 mark_dirty(mut s)
             }
         }
         .SetOverlayStyleEnum { field, val } => {
             apply_overlay_style_enum(mut s, field, val)
             s.overlay_dd_open = ""
-            s.go_overlay_styles_dirty = true
             mark_dirty(mut s)
         }
         .ResetGlobalOverlayTheme => {
@@ -6370,13 +6287,11 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             s.overlay_chat_tts_style.show_card_borders = def.show_card_borders
             s.overlay_chat_tts_style.font_scale = def.font_scale
             s.overlay_chat_tts_style.card_radius = def.card_radius
-            s.go_overlay_styles_dirty = true
             mark_dirty(mut s)
             toast(mut s, "Reset Global Overlay Theme to Obsidian Slate default.", false)
         }
         .ResetSubtitlesOverlayStyle => {
             s.overlay_subtitles_style = tc_ws.SubtitlesOverlayStyle {}
-            s.go_overlay_styles_dirty = true
             mark_dirty(mut s)
             toast(mut s, "Reset Voice Subtitles Style to default.", false)
         }
@@ -6442,11 +6357,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     record_trusted_native_pin(mut s, p.id, p.sha256_hex)
                     s.discovered_plugins[idx].trusted = true
                     s.discovered_plugins[idx].status = "Trusted (SHA-256 pinned)"
-                    if (s.go_config_active) {
-                        emit_save_go_config(mut s, false)
-                    } else {
-                        emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
-                    }
+                    emit_save_config(mut s, false)
                     toast(mut s, "Pinned SHA-256 for ${p.name}", false)
                 }
             }
@@ -6487,16 +6398,11 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .SetRemoteUrl(u) => { s.remote_url = u; mark_dirty(mut s) }
         .SaveConfigToDisk => {
-            if (s.go_config_active) {
-                emit_save_go_config(mut s, false)
-            } else {
-                emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
-                toast(mut s, "Saving config.json...", false)
-            }
+            emit_save_config(mut s, false)
         }
         .ExportBackupZip => {
-            let encoded = if (s.go_config_active) {
-                tc_config.encode_go_config_merged(build_go_config(s), s.loaded_go_config.raw_json, true)
+            let encoded = if (s.config_store_active) {
+                tc_config.encode_app_config_merged(build_config(s), s.loaded_config.raw_json, true)
             } else {
                 std.json.encode_pretty(build_persisted_cfg(s))
             }
@@ -6538,8 +6444,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (s.editing_viewer_idx is .Some(i)) {
                 if (i < s.viewers.len()) {
                     s.viewers[i].speed_override = std.num.clamp<f32>(val, 0.0, 2.0)
-                    s.go_viewers_dirty = true
-                    if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
+                    if (s.config_store_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
                 }
             }
         }
@@ -6547,24 +6452,21 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (s.editing_viewer_idx is .Some(i)) {
                 if (i < s.viewers.len()) {
                     s.viewers[i].spoken_nickname = nick
-                    s.go_viewers_dirty = true
-                    if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
+                    if (s.config_store_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
                 }
             }
         }
         .ToggleViewerAlwaysAllow(i) => {
             if (i < s.viewers.len()) {
                 s.viewers[i].always_allow = !s.viewers[i].always_allow
-                s.go_viewers_dirty = true
-                if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
+                if (s.config_store_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
             }
         }
         .SetViewerLinkedGroup(g) => {
             if (s.editing_viewer_idx is .Some(i)) {
                 if (i < s.viewers.len()) {
                     s.viewers[i].linked_group = g
-                    s.go_viewers_dirty = true
-                    if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
+                    if (s.config_store_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
                 }
             }
         }
@@ -6700,7 +6602,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_SB_WS_PASSWORD, value: "" })
         }
         .SetSbWsOutUrl(u) => { s.sb_ws_out_url = u; mark_dirty(mut s) }
-        .ToggleSbWsOutEnabled => { s.sb_ws_out_enabled = !s.sb_ws_out_enabled; s.go_bot_dirty = true; mark_dirty(mut s) }
+        .ToggleSbWsOutEnabled => { s.sb_ws_out_enabled = !s.sb_ws_out_enabled; mark_dirty(mut s) }
         .ApplySbPreviewImport => {
             let acts = std.mem.take(mut s.sb_preview_actions)
             let scripts = std.mem.take(mut s.sb_preview_scripts)
@@ -6844,14 +6746,13 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 is_preview: true, log_event: false
             })
         }
-        .SetObsHost(h) => { s.obs_host = h; s.go_bot_dirty = true; mark_dirty(mut s) }
+        .SetObsHost(h) => { s.obs_host = h; mark_dirty(mut s) }
         .SetObsPortText(pt) => {
             s.obs_port_text = pt.clone()
             let parsed_port: Option<u64> = try { .Some(std.num.parse_u64(pt.trim())?) } catch { _ => .None }
             if (parsed_port is .Some(n)) {
                 if (n > 0 && n <= 65535) {
                     s.obs_port = n.to_u16()
-                    s.go_bot_dirty = true
                     mark_dirty(mut s)
                 }
             }
@@ -7067,7 +6968,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
             s.llp_modal_open = false
             s.llp_dd_open = ""
-            s.go_live_logs_dirty = true
             mark_dirty(mut s)
         }
         .DeleteLiveLogPreset(idx) => {
@@ -7083,7 +6983,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 if (s.chat_overlay_behavior.preset_id == del_id && s.live_log_presets.len() > 0u64) {
                     s.chat_overlay_behavior.preset_id = s.live_log_presets[0].id.clone()
                 }
-                s.go_live_logs_dirty = true
                 mark_dirty(mut s)
                 toast(mut s, "Deleted Live Log '${del_name}'.", false)
             }
@@ -7196,7 +7095,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let _ = s.layer_coord_inputs.remove("${key}:y")
                 let _ = s.layer_coord_inputs.remove("${key}:w")
                 let _ = s.layer_coord_inputs.remove("${key}:h")
-                s.go_unified_layout_dirty = true
                 mark_dirty(mut s)
             }
         }
@@ -7423,8 +7321,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 action_id: aid
             })
             sync_bot_triggers_from_go(mut s)
-            s.go_bot_tabs_dirty = true
-            s.go_bot_dirty = true
             s.new_trigger_pattern = ""
             mark_dirty(mut s)
             toast(mut s, "Added bot trigger.", false)
@@ -7437,8 +7333,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 }
                 s.go_triggers = kept
                 sync_bot_triggers_from_go(mut s)
-                s.go_bot_tabs_dirty = true
-                s.go_bot_dirty = true
                 mark_dirty(mut s)
                 toast(mut s, "Deleted bot trigger.", false)
             } else if (idx < s.bot_triggers.len()) {
@@ -7455,8 +7349,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (idx < s.go_triggers.len()) {
                 s.go_triggers[idx].enabled = !s.go_triggers[idx].enabled
                 sync_bot_triggers_from_go(mut s)
-                s.go_bot_tabs_dirty = true
-                s.go_bot_dirty = true
                 mark_dirty(mut s)
             } else if (idx < s.bot_triggers.len()) {
                 s.bot_triggers[idx].enabled = !s.bot_triggers[idx].enabled
@@ -7680,8 +7572,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 }
                 // Keep legacy steps projection synchronized with lossless sub_actions.
                 sync_action_legacy_steps(mut s.actions[ai])
-                s.go_bot_actions_dirty = true
-                s.go_bot_dirty = true
                 sync_bot_engine_from_state(mut s)
                 mark_dirty(mut s)
                 toast(mut s, "Saved sub-action step.", false)
@@ -7711,8 +7601,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (ai < s.actions.len()) {
                 if (move_sub_action_at(mut s.actions[ai].sub_actions, path.view_of(), idx, delta)) {
                     sync_action_legacy_steps(mut s.actions[ai])
-                    s.go_bot_actions_dirty = true
-                    s.go_bot_dirty = true
                     sync_bot_engine_from_state(mut s)
                     mark_dirty(mut s)
                 }
@@ -7723,8 +7611,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (ai < s.actions.len()) {
                 if (delete_sub_action_at(mut s.actions[ai].sub_actions, path.view_of(), idx)) {
                     sync_action_legacy_steps(mut s.actions[ai])
-                    s.go_bot_actions_dirty = true
-                    s.go_bot_dirty = true
                     sync_bot_engine_from_state(mut s)
                     mark_dirty(mut s)
                     toast(mut s, "Deleted sub-action step.", false)
@@ -7749,8 +7635,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     dup.id = "step-${s.seq}"
                     if (insert_sub_action_after_at(mut s.actions[ai].sub_actions, path.view_of(), idx, dup)) {
                         sync_action_legacy_steps(mut s.actions[ai])
-                        s.go_bot_actions_dirty = true
-                        s.go_bot_dirty = true
                         sync_bot_engine_from_state(mut s)
                         mark_dirty(mut s)
                         toast(mut s, "Duplicated sub-action step.", false)
@@ -7767,8 +7651,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     copy.id = "step-${s.seq}"
                     if (push_sub_action_at(mut s.actions[ai].sub_actions, path.view_of(), copy)) {
                         sync_action_legacy_steps(mut s.actions[ai])
-                        s.go_bot_actions_dirty = true
-                        s.go_bot_dirty = true
                         sync_bot_engine_from_state(mut s)
                         mark_dirty(mut s)
                         toast(mut s, "Pasted step.", false)
@@ -7887,16 +7769,12 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
             s.action_editor_open = false
             s.action_editor_idx = .None
-            s.go_bot_actions_dirty = true
-            s.go_bot_dirty = true
             sync_bot_engine_from_state(mut s)
             mark_dirty(mut s)
         }
         .ToggleActionDeck(ai) => {
             if (ai < s.actions.len()) {
                 s.actions[ai].expose_to_deck = !s.actions[ai].expose_to_deck
-                s.go_bot_actions_dirty = true
-                s.go_bot_dirty = true
                 mark_dirty(mut s)
                 let lbl = s.actions[ai].name.clone()
                 if (s.actions[ai].expose_to_deck) {
@@ -8120,7 +7998,6 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 kept.push(code)
             }
             s.subtitle_target_langs = kept
-            s.go_stt_dirty = true
             mark_dirty(mut s)
         }
         .ApplyHardwarePreset(preset_id) => {
@@ -8959,7 +8836,6 @@ fn move_overlay_layer_z(mut s: DesktopState, key: str, delta: i64) {
 }
 
 fn apply_overlay_style_color(mut s: DesktopState, field: str, hex: str) {
-    s.go_overlay_styles_dirty = true
     let hx = hex.clone()
     if (field == "bg_color") { s.overlay_chat_tts_style.bg_color = hx }
     else if (field == "paid_bg_color") { s.overlay_chat_tts_style.paid_bg_color = hx }
@@ -9015,7 +8891,6 @@ fn apply_overlay_style_color(mut s: DesktopState, field: str, hex: str) {
 }
 
 fn apply_overlay_style_num(mut s: DesktopState, field: str, val: f64) {
-    s.go_overlay_styles_dirty = true
     if (field == "bg_opacity") { s.overlay_chat_tts_style.bg_opacity = tc_ws.clamp_f64_safe(val, 0.0, 100.0) }
     else if (field == "paid_bg_opacity") { s.overlay_chat_tts_style.paid_bg_opacity = tc_ws.clamp_f64_safe(val, 0.0, 100.0) }
     else if (field == "font_scale") { s.overlay_chat_tts_style.font_scale = tc_ws.clamp_f64_safe(val, 70.0, 200.0) }
@@ -9036,7 +8911,6 @@ fn apply_overlay_style_num(mut s: DesktopState, field: str, val: f64) {
 }
 
 fn apply_overlay_style_bool(mut s: DesktopState, field: str) {
-    s.go_overlay_styles_dirty = true
     if (field == "show_card_borders") { s.overlay_chat_tts_style.show_card_borders = !s.overlay_chat_tts_style.show_card_borders }
     else if (field == "show_user_avatars") { s.overlay_chat_tts_style.show_user_avatars = !s.overlay_chat_tts_style.show_user_avatars }
     else if (field == "use_user_name_colors") { s.overlay_chat_tts_style.use_user_name_colors = !s.overlay_chat_tts_style.use_user_name_colors }
@@ -9090,7 +8964,6 @@ fn apply_overlay_style_bool(mut s: DesktopState, field: str) {
 }
 
 fn apply_overlay_style_enum(mut s: DesktopState, field: str, val: str) {
-    s.go_overlay_styles_dirty = true
     let ev = val.clone()
     if (field == "platform_badge_mode") { s.overlay_chat_tts_style.platform_badge_mode = ev }
     else if (field == "sub_partial_mode") { s.overlay_subtitles_style.sub_partial_mode = ev }
@@ -9573,7 +9446,7 @@ test "plugin platform filtering, auto-start, user_stopped guard, manifest metada
     assert !s.user_stopped_plugins.contains("com.demo.curplat")
     assert s.trusted_plugins.lookup("com.demo.curplat") == .Some("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
     assert s.pending_cmds.len() == 2u64
-    assert s.pending_cmds[0] is .SaveConfig(_)
+    assert (s.pending_cmds[0] is .SaveConfig(_)) || (s.pending_cmds[0] is .SaveConfigSilent(_))
     assert s.pending_cmds[1] is .RescanPlugins
 
     // 6. Strict < revision guard on PluginUiPatched accepts same-rev refresh (5 == 5) and rejects stale (4 < 5)

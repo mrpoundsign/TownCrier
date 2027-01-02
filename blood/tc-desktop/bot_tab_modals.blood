@@ -530,8 +530,6 @@ pub fn save_csharp_step_editor(mut s: DesktopState, mut sa: tc_config.GoBotSubAc
             references: refs
         })
     }
-    s.go_bot_tabs_dirty = true
-    s.go_bot_dirty = true
 }
 
 fn draw_csharp_line_row(mut v: ui.View<DesktopMsg>, idx: u64, line_text: str) {
@@ -725,8 +723,6 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
                 s.go_commands.push(d.clone())
             }
             sync_bot_commands_from_go(mut s)
-            s.go_bot_tabs_dirty = true
-            s.go_bot_dirty = true
             s.cmd_editor_open = false
             s.cmd_editor_idx = .None
             mark_dirty(mut s)
@@ -737,8 +733,6 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
             if (ci < s.go_commands.len()) {
                 s.go_commands[ci].enabled = !s.go_commands[ci].enabled
                 sync_bot_commands_from_go(mut s)
-                s.go_bot_tabs_dirty = true
-                s.go_bot_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -789,8 +783,6 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
                 s.go_voice_commands.push(d.clone())
             }
             sync_bot_voice_commands_from_go(mut s)
-            s.go_bot_tabs_dirty = true
-            s.go_bot_dirty = true
             s.vcmd_editor_open = false
             s.vcmd_editor_idx = .None
             mark_dirty(mut s)
@@ -801,8 +793,6 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
             if (vi < s.go_voice_commands.len()) {
                 s.go_voice_commands[vi].enabled = !s.go_voice_commands[vi].enabled
                 sync_bot_voice_commands_from_go(mut s)
-                s.go_bot_tabs_dirty = true
-                s.go_bot_dirty = true
                 mark_dirty(mut s)
             }
             true
@@ -865,8 +855,6 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
                 s.go_triggers.push(d.clone())
             }
             sync_bot_triggers_from_go(mut s)
-            s.go_bot_tabs_dirty = true
-            s.go_bot_dirty = true
             s.trig_editor_open = false
             s.trig_editor_idx = .None
             mark_dirty(mut s)
@@ -931,8 +919,6 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
                 s.go_timers.push(d.clone())
             }
             sync_bot_timers_from_go(mut s)
-            s.go_bot_tabs_dirty = true
-            s.go_bot_dirty = true
             s.timer_editor_open = false
             s.timer_editor_idx = .None
             mark_dirty(mut s)
@@ -945,8 +931,6 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
             s.bot_timer_min_gap_sec = v
             s.timer_min_gap_input = "${v}"
             sync_timer_scheduler_from_state(mut s)
-            s.go_bot_tabs_dirty = true
-            s.go_bot_dirty = true
             mark_dirty(mut s)
             toast(mut s, "Timer min gap set to ${v}s.", false)
             true
@@ -988,8 +972,6 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
                 s.go_queues.push(d.clone())
             }
             sync_bot_queues_from_go(mut s)
-            s.go_bot_tabs_dirty = true
-            s.go_bot_dirty = true
             s.queue_editor_open = false
             s.queue_editor_idx = .None
             mark_dirty(mut s)
@@ -1010,8 +992,6 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
                 }
                 s.go_queues = kept
                 sync_bot_queues_from_go(mut s)
-                s.go_bot_tabs_dirty = true
-                s.go_bot_dirty = true
                 mark_dirty(mut s)
                 toast(mut s, "Deleted queue '${qnm}'.", false)
             }
@@ -1167,8 +1147,6 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
                 s.session.bot_engine.global_vars.insert(d.name.clone(), final_cur.clone())
                 emit_cmd(mut s, .SaveBotVar { name: d.name.clone(), value: final_cur })
             }
-            s.go_bot_tabs_dirty = true
-            s.go_bot_dirty = true
             s.var_editor_open = false
             mark_dirty(mut s)
             toast(mut s, "Saved %${sc}.${d.name}%.", false)
@@ -1222,8 +1200,6 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
                 }
             }
             s.go_variables = kept
-            s.go_bot_tabs_dirty = true
-            s.go_bot_dirty = true
             mark_dirty(mut s)
             toast(mut s, "Deleted %${clean_sc}.${clean_nm}%.", false)
             true
@@ -1278,17 +1254,17 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
         }
 
         // ---- Streamer.bot Config Parity ----
-        .ToggleSbServerEnabled => { s.sb_server_enabled = !s.sb_server_enabled; s.go_bot_dirty = true; mark_dirty(mut s); true }
-        .ToggleSbDedicatedListener => { s.sb_dedicated_listener = !s.sb_dedicated_listener; s.go_bot_dirty = true; mark_dirty(mut s); true }
-        .ToggleSbDebugLogging => { s.sb_debug_logging = !s.sb_debug_logging; s.go_bot_dirty = true; mark_dirty(mut s); true }
-        .SetSbServerHost(h) => { s.sb_server_host = h; s.go_bot_dirty = true; mark_dirty(mut s); true }
-        .SetSbServerPortText(p) => { s.sb_server_port_text = p; s.go_bot_dirty = true; mark_dirty(mut s); true }
-        .ToggleSbBridgeAutoReconnect => { s.sb_bridge_auto_reconnect = !s.sb_bridge_auto_reconnect; s.go_bot_dirty = true; mark_dirty(mut s); true }
-        .ToggleSbBridgeForwardEvents => { s.sb_bridge_forward_events = !s.sb_bridge_forward_events; s.go_bot_dirty = true; mark_dirty(mut s); true }
-        .SetSbBridgeHost(h) => { s.sb_bridge_host = h; s.go_bot_dirty = true; mark_dirty(mut s); true }
-        .SetSbBridgePortText(p) => { s.sb_bridge_port_text = p; s.go_bot_dirty = true; mark_dirty(mut s); true }
-        .SetSbBridgeEndpoint(e) => { s.sb_bridge_endpoint = e; s.go_bot_dirty = true; mark_dirty(mut s); true }
-        .ToggleSbAllowCSharpOAuth => { s.sb_allow_csharp_oauth = !s.sb_allow_csharp_oauth; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .ToggleSbServerEnabled => { s.sb_server_enabled = !s.sb_server_enabled; mark_dirty(mut s); true }
+        .ToggleSbDedicatedListener => { s.sb_dedicated_listener = !s.sb_dedicated_listener; mark_dirty(mut s); true }
+        .ToggleSbDebugLogging => { s.sb_debug_logging = !s.sb_debug_logging; mark_dirty(mut s); true }
+        .SetSbServerHost(h) => { s.sb_server_host = h; mark_dirty(mut s); true }
+        .SetSbServerPortText(p) => { s.sb_server_port_text = p; mark_dirty(mut s); true }
+        .ToggleSbBridgeAutoReconnect => { s.sb_bridge_auto_reconnect = !s.sb_bridge_auto_reconnect; mark_dirty(mut s); true }
+        .ToggleSbBridgeForwardEvents => { s.sb_bridge_forward_events = !s.sb_bridge_forward_events; mark_dirty(mut s); true }
+        .SetSbBridgeHost(h) => { s.sb_bridge_host = h; mark_dirty(mut s); true }
+        .SetSbBridgePortText(p) => { s.sb_bridge_port_text = p; mark_dirty(mut s); true }
+        .SetSbBridgeEndpoint(e) => { s.sb_bridge_endpoint = e; mark_dirty(mut s); true }
+        .ToggleSbAllowCSharpOAuth => { s.sb_allow_csharp_oauth = !s.sb_allow_csharp_oauth; mark_dirty(mut s); true }
         _ => false
     }
 }

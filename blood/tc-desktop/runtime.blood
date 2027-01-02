@@ -86,10 +86,8 @@ pub enum RuntimeCmd {
     ObsToggleRecord
     ObsToggleStream
     BotHttpGet { url: str, allow_private: bool }
-    SaveConfig(DesktopPersistedConfig)
-    SaveConfigSilent(DesktopPersistedConfig)
-    SaveGoConfig(tc_config.GoConfig)
-    SaveGoConfigSilent(tc_config.GoConfig)
+    SaveConfig(tc_config.AppConfig)
+    SaveConfigSilent(tc_config.AppConfig)
     ImportBackupZip(str)
     ListConfigSnapshots
     RollbackConfigSnapshot(str)
@@ -265,9 +263,9 @@ pub enum BackendEvent {
     ServerApiSetVolume(f32)
     ServerApiTriggerAction(str)
     ConfigSnapshotsLoaded(Vec<ConfigSnapshotInfo>)
-    GoConfigSavedRaw(Option<str>)
-    ConfigReloaded(LoadedGoConfigEvent)
-    BackupImported { ok: bool, detail: str, reloaded_cfg: Option<LoadedGoConfigEvent> }
+    ConfigSavedRaw(Option<str>)
+    ConfigReloaded(LoadedConfigEvent)
+    BackupImported { ok: bool, detail: str, reloaded_cfg: Option<LoadedConfigEvent> }
     PathPicked { target: str, path: str }
     Toast { msg: str, is_err: bool }
 }
@@ -1268,7 +1266,7 @@ pub struct RuntimeInitConfig {
     pub backups_dir: str = ""
     pub exports_dir: str = ""
     pub plugins_dirs: Vec<str> = []
-    pub initial_loaded_go_config: tc_config.LoadedGoConfig = tc_config.LoadedGoConfig.empty()
+    pub initial_loaded_config: tc_config.LoadedAppConfig = tc_config.LoadedAppConfig.empty()
     pub bot_state_db_path: str = ""
     pub plugin_kv_db_path: str = ""
     pub isolated_config: bool = false
@@ -1493,7 +1491,7 @@ pub fn run_tts_worker(
     }
     let models_root = init_cfg.models_root.clone()
     let whisper_helper_path = init_cfg.whisper_helper_path.clone()
-    let loaded_go_cfg = init_cfg.initial_loaded_go_config.clone()
+    let loaded_go_cfg = init_cfg.initial_loaded_config.clone()
     let lan_cb = tc_remote.CircuitBreaker {}
 
     // Report installed local models + detected Vulkan GPUs immediately
@@ -1833,40 +1831,25 @@ pub fn run_tts_worker(
                         } catch { _ => false }
                         push_toast(ev_tx, if (ok) { "Bot HTTP GET -> ${url}" } else { "Bot HTTP GET blocked/failed: ${url}" }, !ok)
                     }
-                    .SaveConfig(cfg) => {
+                    .SaveConfig(gcfg) => {
                         if (!init_cfg.config_path.is_empty()) {
-                            if (loaded_go_cfg.load_error is .Some(err)) {
-                                push_toast(ev_tx, "Refusing to overwrite corrupt config.json: ${err}", true)
-                            } else {
-                                let ok = save_persisted_config_to(init_cfg.config_path, cfg)
-                                push_toast(ev_tx, if (ok) { "Saved -> ${init_cfg.config_path}" } else { "Failed to save config!" }, !ok)
-                            }
-                        }
-                    }
-                    .SaveConfigSilent(cfg) => {
-                        if (!init_cfg.config_path.is_empty() && (loaded_go_cfg.load_error is .None)) {
-                            let _ = save_persisted_config_to(init_cfg.config_path, cfg)
-                        }
-                    }
-                    .SaveGoConfig(gcfg) => {
-                        if (!init_cfg.config_path.is_empty()) {
-                            match (tc_config.save_go_config_safe(init_cfg.config_path, loaded_go_cfg, gcfg)) {
+                            match (tc_config.save_app_config_safe(init_cfg.config_path, loaded_go_cfg, gcfg)) {
                                 .Ok(next_loaded) => {
                                     let saved_raw = next_loaded.raw_json.clone()
                                     loaded_go_cfg = next_loaded
-                                    push_ev(ev_tx, .GoConfigSavedRaw(saved_raw))
+                                    push_ev(ev_tx, .ConfigSavedRaw(saved_raw))
                                     push_toast(ev_tx, "Saved -> ${init_cfg.config_path}", false)
                                 }
                                 .Err(err) => push_toast(ev_tx, "Config save blocked: ${err}", true)
                             }
                         }
                     }
-                    .SaveGoConfigSilent(gcfg) => {
+                    .SaveConfigSilent(gcfg) => {
                         if (!init_cfg.config_path.is_empty()) {
-                            if (tc_config.save_go_config_safe(init_cfg.config_path, loaded_go_cfg, gcfg) is .Ok(next_loaded)) {
+                            if (tc_config.save_app_config_safe(init_cfg.config_path, loaded_go_cfg, gcfg) is .Ok(next_loaded)) {
                                 let saved_raw = next_loaded.raw_json.clone()
                                 loaded_go_cfg = next_loaded
-                                push_ev(ev_tx, .GoConfigSavedRaw(saved_raw))
+                                push_ev(ev_tx, .ConfigSavedRaw(saved_raw))
                             }
                         }
                     }
@@ -1882,7 +1865,7 @@ pub fn run_tts_worker(
                                 push_ev(ev_tx, .BackupImported {
                                     ok: true
                                     detail: "Imported backup from ${zip_path}"
-                                    reloaded_cfg: .Some(LoadedGoConfigEvent.from_loaded(next_loaded))
+                                    reloaded_cfg: .Some(LoadedConfigEvent.from_loaded(next_loaded))
                                 })
                                 push_ev(ev_tx, .ConfigSnapshotsLoaded(list_config_snapshots(init_cfg.config_path)))
                             }
@@ -1900,7 +1883,7 @@ pub fn run_tts_worker(
                         match (rollback_config_snapshot(init_cfg.config_path, snap_path)) {
                             .Ok(next_loaded) => {
                                 loaded_go_cfg = next_loaded.clone()
-                                push_ev(ev_tx, .ConfigReloaded(LoadedGoConfigEvent.from_loaded(next_loaded)))
+                                push_ev(ev_tx, .ConfigReloaded(LoadedConfigEvent.from_loaded(next_loaded)))
                                 push_ev(ev_tx, .ConfigSnapshotsLoaded(list_config_snapshots(init_cfg.config_path)))
                             }
                             .Err(err) => push_toast(ev_tx, "Rollback failed: ${err}", true)
@@ -2014,7 +1997,7 @@ pub fn run_tts_worker(
                     .RescanPlugins => {
                         let trusted: Map<str, str> = Map.new()
                         if (!init_cfg.config_path.is_empty()) {
-                            let lc = tc_config.load_go_config_safe(init_cfg.config_path)
+                            let lc = tc_config.load_app_config_safe(init_cfg.config_path)
                             lc.config.plugins.trusted_native.for_each { pid, pin =>
                                 if (!pin.sha256.is_empty()) {
                                     trusted.insert(pid.clone(), pin.sha256.clone())

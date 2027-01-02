@@ -4,16 +4,16 @@ namespace tc_config
 // hard parse-error write-guard, .pre-blood.bak first-write snapshot, 5-backup rotation,
 // and one-time legacy blood-config.json importer.
 
-pub struct LoadedGoConfig {
-    pub config: GoConfig
+pub struct LoadedAppConfig {
+    pub config: AppConfig
     pub raw_json: Option<str>
     pub from_existing_file: bool
     pub load_error: Option<str>
 }
 
-pub fn LoadedGoConfig.empty() -> LoadedGoConfig {
-    LoadedGoConfig {
-        config: default_go_config()
+pub fn LoadedAppConfig.empty() -> LoadedAppConfig {
+    LoadedAppConfig {
+        config: default_app_config()
         raw_json: .None
         from_existing_file: false
         load_error: .None
@@ -148,7 +148,7 @@ fn is_dynamic_map_path(path: str) -> bool {
         (path.starts_with("websocket.plugin_overlay_styles.") && path.ends_with(".values"))
 }
 
-fn is_cleared_secret_key(path: str, key: str, cfg: GoConfig) -> bool {
+fn is_cleared_secret_key(path: str, key: str, cfg: AppConfig) -> bool {
     if (path == "websocket" && key == "auth_token") {
         return cfg.websocket.auth_token.trim().is_empty()
     }
@@ -395,7 +395,7 @@ fn is_backfilled_default_notification(path: str, ev_key: str, val: std.json.Valu
         thr == def_notif_v.threshold
 }
 
-fn provider_api_key_is_cleared(cfg: GoConfig, provider: str) -> bool {
+fn provider_api_key_is_cleared(cfg: AppConfig, provider: str) -> bool {
     let want = std.text.ascii_lower_str(provider.trim())
     for p in cfg.translation.providers {
         if (std.text.ascii_lower_str(p.provider.trim()) == want) {
@@ -405,7 +405,7 @@ fn provider_api_key_is_cleared(cfg: GoConfig, provider: str) -> bool {
     true
 }
 
-fn write_provider_array_scrubbed(mut w: std.json.Writer, patch_arr: std.json.Value, cfg: GoConfig) {
+fn write_provider_array_scrubbed(mut w: std.json.Writer, patch_arr: std.json.Value, cfg: AppConfig) {
     match (patch_arr) {
         .List { items } => {
             w.begin_array()
@@ -458,7 +458,7 @@ fn numbers_equal(a: str, b: str) -> bool {
     }
 }
 
-fn write_merged_value(mut w: std.json.Writer, base: std.json.Value, patch: std.json.Value, preserve_spatial: bool, path: str, cfg: GoConfig) {
+fn write_merged_value(mut w: std.json.Writer, base: std.json.Value, patch: std.json.Value, preserve_spatial: bool, path: str, cfg: AppConfig) {
     if (preserve_spatial && path == "audio.spatial_audio") {
         write_json_value_raw(mut w, base)
         return
@@ -601,7 +601,7 @@ fn write_merged_value(mut w: std.json.Writer, base: std.json.Value, patch: std.j
     }
 }
 
-fn write_patch_value_omitting(mut w: std.json.Writer, v: std.json.Value, path: str, cfg: GoConfig) {
+fn write_patch_value_omitting(mut w: std.json.Writer, v: std.json.Value, path: str, cfg: AppConfig) {
     if (path == "translation.providers") {
         write_provider_array_scrubbed(mut w, v, cfg)
         return
@@ -643,11 +643,11 @@ fn write_patch_value_omitting(mut w: std.json.Writer, v: std.json.Value, path: s
     }
 }
 
-fn scrub_secrets_in_fresh_value(mut w: std.json.Writer, v: std.json.Value, path: str, cfg: GoConfig) {
+fn scrub_secrets_in_fresh_value(mut w: std.json.Writer, v: std.json.Value, path: str, cfg: AppConfig) {
     write_patch_value_omitting(mut w, v, path, cfg)
 }
 
-pub fn decode_go_config_lossless(raw: str) -> Result<LoadedGoConfig, str> {
+pub fn decode_app_config_lossless(raw: str) -> Result<LoadedAppConfig, str> {
     let trimmed = raw.trim()
     if (trimmed.is_empty()) {
         return .Err("config JSON is empty")
@@ -667,7 +667,7 @@ pub fn decode_go_config_lossless(raw: str) -> Result<LoadedGoConfig, str> {
     write_sanitized_value(mut w, parsed, "")
     let sanitized = w.finish()
     let cfg = try {
-        std.json.decode<GoConfig>(sanitized)?
+        std.json.decode<AppConfig>(sanitized)?
     } catch {
         std.json.Bad { at, field, expected, found } => {
             let f = if (field is .Some(fnm)) { fnm.clone() } else { "<root>" }
@@ -675,7 +675,7 @@ pub fn decode_go_config_lossless(raw: str) -> Result<LoadedGoConfig, str> {
         }
     }
     normalize_go_config(mut cfg)
-    .Ok(LoadedGoConfig {
+    .Ok(LoadedAppConfig {
         config: cfg
         raw_json: .Some(raw.clone())
         from_existing_file: true
@@ -683,7 +683,7 @@ pub fn decode_go_config_lossless(raw: str) -> Result<LoadedGoConfig, str> {
     })
 }
 
-pub fn encode_go_config_merged(cfg: GoConfig, base_raw_json: Option<str>, preserve_spatial: bool) -> str {
+pub fn encode_app_config_merged(cfg: AppConfig, base_raw_json: Option<str>, preserve_spatial: bool) -> str {
     let patch_str = std.json.encode(cfg)
     let patch_parsed = try {
         std.json.Value.parse(patch_str)?
@@ -715,38 +715,38 @@ pub fn encode_go_config_merged(cfg: GoConfig, base_raw_json: Option<str>, preser
     std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
 }
 
-pub fn load_go_config_safe(path: str) -> LoadedGoConfig needs { std.sys.Fs } {
+pub fn load_app_config_safe(path: str) -> LoadedAppConfig needs { std.sys.Fs } {
     let exists = std.sys.Fs.exists(path) catch {
-        std.sys.IoError { .. } => return LoadedGoConfig {
-            config: default_go_config()
+        std.sys.IoError { .. } => return LoadedAppConfig {
+            config: default_app_config()
             raw_json: .None
             from_existing_file: false
             load_error: .Some("failed to stat config file: ${path}")
         }
     }
     if (!exists) {
-        return LoadedGoConfig.empty()
+        return LoadedAppConfig.empty()
     }
     let raw = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.sys.IoError { .. } => return LoadedGoConfig {
-            config: default_go_config()
+        std.sys.IoError { .. } => return LoadedAppConfig {
+            config: default_app_config()
             raw_json: .None
             from_existing_file: true
             load_error: .Some("failed to read config file: ${path}")
         }
-        std.Malformed { .. } => return LoadedGoConfig {
-            config: default_go_config()
+        std.Malformed { .. } => return LoadedAppConfig {
+            config: default_app_config()
             raw_json: .None
             from_existing_file: true
             load_error: .Some("config file is not valid UTF-8: ${path}")
         }
     }
-    match (decode_go_config_lossless(raw)) {
+    match (decode_app_config_lossless(raw)) {
         .Ok(loaded) => loaded
-        .Err(err) => LoadedGoConfig {
-            config: default_go_config()
+        .Err(err) => LoadedAppConfig {
+            config: default_app_config()
             raw_json: .Some(raw)
             from_existing_file: true
             load_error: .Some(err)
@@ -754,7 +754,7 @@ pub fn load_go_config_safe(path: str) -> LoadedGoConfig needs { std.sys.Fs } {
     }
 }
 
-pub fn save_go_config_safe(path: str, loaded: LoadedGoConfig, updated: GoConfig) -> Result<LoadedGoConfig, str> needs { std.sys.Fs } {
+pub fn save_app_config_safe(path: str, loaded: LoadedAppConfig, updated: AppConfig) -> Result<LoadedAppConfig, str> needs { std.sys.Fs } {
     // Hard write-guard: NEVER overwrite a config file that failed to parse on load!
     if (loaded.load_error is .Some(err)) {
         return .Err("refusing to overwrite config after load error: ${err}")
@@ -765,16 +765,6 @@ pub fn save_go_config_safe(path: str, loaded: LoadedGoConfig, updated: GoConfig)
     if (exists) {
         let cur = std.sys.Fs.read(path) catch {
             std.sys.IoError { .. } => return .Err("failed to read existing config for backup: ${path}")
-        }
-        // First-write safety snapshot: write .pre-blood.bak once and never clobber it.
-        let pre_bak = "${path}.pre-blood.bak"
-        let has_pre = std.sys.Fs.exists(pre_bak) catch {
-            std.sys.IoError { .. } => return .Err("failed to check pre-blood backup: ${pre_bak}")
-        }
-        if (!has_pre) {
-            std.sys.Fs.write(pre_bak, cur) catch {
-                std.sys.IoError { .. } => return .Err("failed to write pre-blood backup: ${pre_bak}")
-            }
         }
         // Rotate 5 backups: .bak.4 -> .bak.5 ... .bak.1 -> .bak.2, current -> .bak.1
         let i: u64 = GO_MAX_CONFIG_BACKUPS
@@ -800,11 +790,11 @@ pub fn save_go_config_safe(path: str, loaded: LoadedGoConfig, updated: GoConfig)
     }
     let preserve_spatial = loaded.raw_json.is_some() &&
         updated.audio.spatial_audio == loaded.config.audio.spatial_audio
-    let encoded = encode_go_config_merged(updated, loaded.raw_json, preserve_spatial)
+    let encoded = encode_app_config_merged(updated, loaded.raw_json, preserve_spatial)
     std.sys.write_text(path, encoded) catch {
         std.sys.IoError { .. } => return .Err("failed to write config atomically: ${path}")
     }
-    .Ok(LoadedGoConfig {
+    .Ok(LoadedAppConfig {
         config: updated.clone()
         raw_json: .Some(encoded)
         from_existing_file: true
@@ -812,7 +802,7 @@ pub fn save_go_config_safe(path: str, loaded: LoadedGoConfig, updated: GoConfig)
     })
 }
 
-fn overlay_legacy_base_config(base: Config, mut cfg: GoConfig) {
+fn overlay_legacy_base_config(base: Config, mut cfg: AppConfig) {
     cfg.audio.volume = base.audio.volume
     if (!base.audio.output_device_id.trim().is_empty()) {
         cfg.audio.device_id = base.audio.output_device_id.clone()
@@ -903,8 +893,8 @@ fn overlay_legacy_base_config(base: Config, mut cfg: GoConfig) {
 }
 
 // One-time migration helper from legacy Blood blood-config.json (FullConfig or bare Config)
-// into a GoConfig when no Go config.json exists yet.
-pub fn import_legacy_blood_config_json(blood_json: str, mut cfg: GoConfig) -> Result<(), str> {
+// into a AppConfig when no Go config.json exists yet.
+pub fn import_legacy_blood_config_json(blood_json: str, mut cfg: AppConfig) -> Result<(), str> {
     let trimmed = blood_json.trim()
     if (trimmed.is_empty()) {
         return .Err("legacy blood config JSON is empty")

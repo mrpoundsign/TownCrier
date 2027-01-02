@@ -1453,7 +1453,7 @@ fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs 
     run_all_docshots(out_dir, persisted)
 }
 
-pub fn build_cli_persisted_config(cfg: tc_config.GoConfig) -> DesktopPersistedConfig {
+pub fn build_cli_persisted_config(cfg: tc_config.AppConfig) -> DesktopPersistedConfig {
     let llps: Vec<tc_ws.LiveLogPreset> = []
     for gp in cfg.logging.live_logs {
         llps.push(go_live_log_to_ws(gp))
@@ -1530,7 +1530,7 @@ pub fn main() -> u8 {
         let bot_state_db_path = paths.bot_state_db_path.clone()
         let plugin_kv_db_path = paths.plugin_kv_db_path.clone()
         let plugins_base_dir = paths.plugins_dir.clone()
-        let loaded = load_go_config_with_legacy_fallback(paths)
+        let loaded = load_app_config(paths)
         let saved_bearer = tc_secrets.get_secret_compat(tc_secrets.KEY_REMOTE_BEARER) ?? ""
         let saved_ws_auth = tc_secrets.get_secret_compat(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN) ?? ""
         let legacy_persisted = build_cli_persisted_config(loaded.config)
@@ -1577,7 +1577,7 @@ pub fn main() -> u8 {
         // Scrub any legacy plaintext secrets from Go config.json into OS keyring (skip saving if load_error is .Some!).
         let (scrubbed_cfg, secrets_migrated) = scrub_go_config_secrets(loaded.config)
         if (secrets_migrated && (loaded.load_error is .None)) {
-            if (tc_config.save_go_config_safe(cfg_path, loaded, scrubbed_cfg) is .Ok(next_loaded)) {
+            if (tc_config.save_app_config_safe(cfg_path, loaded, scrubbed_cfg) is .Ok(next_loaded)) {
                 loaded = next_loaded
             }
         } else if (loaded.load_error is .None) {
@@ -1672,14 +1672,14 @@ pub fn main() -> u8 {
             backups_dir: paths.backups_dir.clone()
             exports_dir: paths.exports_dir.clone()
             plugins_dirs: plugins_dirs
-            initial_loaded_go_config: loaded.clone()
+            initial_loaded_config: loaded.clone()
             bot_state_db_path: bot_state_db_path.clone()
             plugin_kv_db_path: plugin_kv_db_path.clone()
             isolated_config: paths.isolated
         }
-        let s = DesktopState.live_init_go(loaded, saved_feed, legacy_viewers, saved_vars, discovered_plugins)
+        let s = DesktopState.init_from_config(loaded, saved_feed, legacy_viewers, saved_vars, discovered_plugins)
         s.historical_sessions = saved_sessions
-        hydrate_go_secrets_from_keyring(mut s)
+        hydrate_secrets_from_keyring(mut s)
         auto_connect_enabled_platforms(mut s)
         enqueue_avatar_warms_for_feed(mut s, s.feed.view_of())
         enqueue_avatar_warms_for_viewers(mut s, s.viewers.view_of())
@@ -2934,8 +2934,8 @@ pub fn main() -> u8 {
             obs_stop.store(true, .Release)
             panic_flag.store(true, .Release)
             let _ = skip_epoch.fetch_add(1u64, .AcqRel)
-            if (s.loaded_go_config.load_error is .None) {
-                let _ = tc_config.save_go_config_safe(cfg_path, s.loaded_go_config, build_go_config(s))
+            if (s.loaded_config.load_error is .None) {
+                let _ = tc_config.save_app_config_safe(cfg_path, s.loaded_config, build_config(s))
             }
             let _ = cmd_tx.try_send(.Shutdown)
             let _ = db_tx.try_send(.Shutdown)
@@ -3065,7 +3065,7 @@ test "execute_plugin_save_file falls back to sanitized atomic write inside expor
 }
 
 test "build_cli_persisted_config preserves custom Go live_log presets and overlay behavior for popout windows" {
-    let cfg = tc_config.GoConfig {}
+    let cfg = tc_config.AppConfig {}
     cfg.logging.live_logs = [
         tc_config.GoLiveLogPreset {
             id: "live-log-custom"

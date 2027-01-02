@@ -1056,8 +1056,7 @@ test "option 2 jump-to-setting, scope switching, override reset, and overlay/lay
     apply_msg(mut s, .HandleEscape, mut cmds)
     assert s.settings_search.is_empty() && !s.session.queue.panicked
 
-    // ResetPlatformRulesOverrides clears all override fields and marks go_platforms_dirty
-    s.go_platforms_dirty = false
+    // ResetPlatformRulesOverrides clears all override fields
     s.platforms[0].overrides.naturalize_names_mode = "on"
     s.platforms[0].overrides.ignore_mentions_override = "all"
     s.platforms[0].default_voice = "af_bella"
@@ -1066,74 +1065,47 @@ test "option 2 jump-to-setting, scope switching, override reset, and overlay/lay
     assert platform_has_rule_overrides(s.platforms[0])
     assert platform_has_voice_overrides(s.platforms[0])
     apply_msg(mut s, .ResetPlatformRulesOverrides(0u64), mut cmds)
-    assert s.go_platforms_dirty
     assert !platform_has_rule_overrides(s.platforms[0])
     assert s.platforms[0].default_voice.is_empty()
     assert s.platforms[0].speed_override == 0.0
     assert s.platforms[0].pitch_override == 0.0
 
-    // Every overlay style mutation marks go_overlay_styles_dirty = true
-    s.go_overlay_styles_dirty = false
+    // Overlay style mutations apply directly and serialize without dirty flags
     apply_msg(mut s, .ToggleOverlayStyleBool("show_card_borders"), mut cmds)
-    assert s.go_overlay_styles_dirty
-    s.go_overlay_styles_dirty = false
     apply_msg(mut s, .SetOverlayStyleColor { field: "bg_color", hex: "#112233" }, mut cmds)
-    assert s.go_overlay_styles_dirty
-    s.go_overlay_styles_dirty = false
     apply_msg(mut s, .SetOverlayStyleNum { field: "card_radius", val: 12.0 }, mut cmds)
-    assert s.go_overlay_styles_dirty
-    s.go_overlay_styles_dirty = false
     apply_msg(mut s, .SetOverlayStyleEnum { field: "platform_badge_mode", val: "icon" }, mut cmds)
-    assert s.go_overlay_styles_dirty
-    s.go_overlay_styles_dirty = false
     apply_msg(mut s, .ResetGlobalOverlayTheme, mut cmds)
-    assert s.go_overlay_styles_dirty
-    s.go_overlay_styles_dirty = false
     apply_msg(mut s, .ResetSubtitlesOverlayStyle, mut cmds)
-    assert s.go_overlay_styles_dirty
 
-    // Every unified layout mutation marks go_unified_layout_dirty = true
-    s.go_unified_layout_dirty = false
+    // Unified layout mutations apply directly and serialize without dirty flags
     apply_msg(mut s, .MoveOverlayLayerZ { key: "chat", delta: -1 }, mut cmds)
-    assert s.go_unified_layout_dirty
-    s.go_unified_layout_dirty = false
     apply_msg(mut s, .ToggleOverlayLayerVisible("chat"), mut cmds)
-    assert s.go_unified_layout_dirty
-    s.go_unified_layout_dirty = false
     apply_msg(mut s, .SetOverlayLayerScale { key: "chat", scale: 120.0 }, mut cmds)
-    assert s.go_unified_layout_dirty
-    s.go_unified_layout_dirty = false
     apply_msg(mut s, .AlignOverlayLayer { key: "chat", how: "right" }, mut cmds)
-    assert s.go_unified_layout_dirty
-    s.go_unified_layout_dirty = false
     apply_msg(mut s, .ApplyLayerCoords("chat"), mut cmds)
-    assert s.go_unified_layout_dirty
-    s.go_unified_layout_dirty = false
     apply_msg(mut s, .ResetUnifiedLayout, mut cmds)
-    assert s.go_unified_layout_dirty
-    s.go_unified_layout_dirty = false
     s.stage_drag_active = true
     apply_msg(mut s, .StageDragEnd, mut cmds)
-    assert s.go_unified_layout_dirty
 }
 
 test "wave 3 config load error banner renders prominently and write-guard locks saves" {
     let s = new_docshots_state()
     s.is_live = true
     s.config_load_error = "invalid JSON at line 42: unexpected token"
-    s.loaded_go_config = tc_config.LoadedGoConfig {
-        config: tc_config.default_go_config()
+    s.loaded_config = tc_config.LoadedAppConfig {
+        config: tc_config.default_app_config()
         raw_json: .None
         from_existing_file: true
         load_error: .Some("invalid JSON at line 42: unexpected token")
     }
 
-    // Write-guard blocks SaveGoConfig / SaveGoConfigSilent
+    // Write-guard blocks SaveConfig / SaveConfigSilent
     s.pending_cmds.clear()
-    emit_save_go_config(mut s, false)
+    emit_save_config(mut s, false)
     assert s.pending_cmds.len() == 0u64
     assert s.toast_is_err
-    emit_save_go_config(mut s, true)
+    emit_save_config(mut s, true)
     assert s.pending_cmds.len() == 0u64
 
     // Danger banner renders cleanly at the top of Settings without layout errors
@@ -1147,14 +1119,14 @@ test "wave 3 config load error banner renders prominently and write-guard locks 
     w.close()
 }
 
-test "wave 3 settings UI messages dispatch cleanly to apply_go_settings_msg and build_go_config" {
-    let loaded = tc_config.LoadedGoConfig {
-        config: tc_config.default_go_config()
+test "wave 3 settings UI messages dispatch cleanly to apply_go_settings_msg and build_config" {
+    let loaded = tc_config.LoadedAppConfig {
+        config: tc_config.default_app_config()
         raw_json: .None
         from_existing_file: false
         load_error: .None
     }
-    let s = DesktopState.live_init_go(loaded, [], [], [], [])
+    let s = DesktopState.init_from_config(loaded, [], [], [], [])
     let cmds = ui.Cmds.new<DesktopMsg>()
 
     // General / Auto-Voices / Queue
@@ -1224,7 +1196,7 @@ test "wave 3 settings UI messages dispatch cleanly to apply_go_settings_msg and 
     s.go_approved_export_paths.insert("com.demo.ui", exm)
     apply_msg(mut s, .RevokeApprovedExportPath { plugin_id: "com.demo.ui", key: "exports" }, mut cmds)
 
-    let cfg = build_go_config(s)
+    let cfg = build_config(s)
     assert cfg.ui_scale == "1.25"
     assert !cfg.update.check_on_startup
     assert !cfg.global_chat_rules.naturalize_names
@@ -1350,8 +1322,8 @@ test "option 2 settings renders cleanly across all 12 sections, sub-tabs, scopes
 }
 
 test "fix A timer startup seeding, offline gating, initial delay, and min_chat_lines" {
-    let s = DesktopState.live_init_go(
-        tc_config.LoadedGoConfig.empty(),
+    let s = DesktopState.init_from_config(
+        tc_config.LoadedAppConfig.empty(),
         [], [], [], [],
     )
     let base_ms: i64 = 1_798_789_122_000
@@ -2107,8 +2079,8 @@ test "bot Test Run executes live with Go test_args defaults/overrides and opens 
     std.sync.Channel.release(move ev_ch)
 }
 
-test "lossless Go bot config hydration, edit, and build_go_config round-trip preserves file_io, run_action, and nested if_else" {
-    let raw_cfg = tc_config.default_go_config()
+test "lossless Go bot config hydration, edit, and build_config round-trip preserves file_io, run_action, and nested if_else" {
+    let raw_cfg = tc_config.default_app_config()
     raw_cfg.bot.enabled = true
     let nested_then: Vec<tc_config.GoBotSubActionDef> = [
         tc_config.GoBotSubActionDef {
@@ -2134,8 +2106,8 @@ test "lossless Go bot config hydration, edit, and build_go_config round-trip pre
             ]
         }
     ]
-    let loaded = tc_config.LoadedGoConfig { config: raw_cfg, raw_json: .None, from_existing_file: true, load_error: .None }
-    let s = DesktopState.live_init_go(loaded, [], [], [], [])
+    let loaded = tc_config.LoadedAppConfig { config: raw_cfg, raw_json: .None, from_existing_file: true, load_error: .None }
+    let s = DesktopState.init_from_config(loaded, [], [], [], [])
     assert s.actions.len() == 2u64
     assert s.actions[1].expose_to_deck
     assert s.actions[1].variables.len() == 1u64
@@ -2154,9 +2126,8 @@ test "lossless Go bot config hydration, edit, and build_go_config round-trip pre
     edited.text = "Updated VIP %user%"
     apply_msg(mut s, .SetStepEditorDraft(edited), mut cmds)
     apply_msg(mut s, .SaveStepEditorModal, mut cmds)
-    assert s.go_bot_actions_dirty
 
-    let out_cfg = build_go_config(s)
+    let out_cfg = build_config(s)
     assert out_cfg.bot.actions.len() == 2u64
     assert out_cfg.bot.actions[1].expose_to_deck
     assert out_cfg.bot.actions[1].variables.len() == 1u64
@@ -2520,8 +2491,8 @@ test "bot tabs editors, lossless go config round-trip, and inline C# step editor
     assert s.session.bot_engine.session_vars.lookup("session_subs") == .Some("0")
     assert s.session.bot_engine.session_vars.lookup("shouted_out") == .Some("[]")
 
-    // 6. build_go_config() persists all bot tab edits cleanly
-    let built = build_go_config(s)
+    // 6. build_config() persists all bot tab edits cleanly
+    let built = build_config(s)
     assert built.bot.commands.len() == s.go_commands.len()
     assert built.bot.voice_commands.len() == s.go_voice_commands.len()
     assert built.bot.triggers.len() == s.go_triggers.len()
@@ -2660,10 +2631,8 @@ test "polish item 2: BrowsePath emits OpenPathDialog and PathPicked routes every
 
     apply_msg(mut s, .PathPicked { target: "trans_chime", path: "C:/Sounds/trans.ogg" }, mut cmds)
     assert s.trans_chime_sound_path == "C:/Sounds/trans.ogg"
-
-    s.go_tts_dirty = false
     apply_msg(mut s, .PathPicked { target: "tts_model_path", path: "D:/Models/kokoro" }, mut cmds)
-    assert s.tts_model_path == "D:/Models/kokoro" && s.go_tts_dirty
+    assert s.tts_model_path == "D:/Models/kokoro"
 
     s.config_dirty = false
     apply_msg(mut s, .PathPicked { target: "backup_import", path: "C:/Backups/tc.zip" }, mut cmds)
@@ -2678,15 +2647,9 @@ test "polish item 2: BrowsePath emits OpenPathDialog and PathPicked routes every
     let count_before = s.plugin_extra_paths.len()
     apply_msg(mut s, .PathPicked { target: "plugin_extra_path", path: "d:/plugins/extra" }, mut cmds)
     assert s.plugin_extra_paths.len() == count_before
-
-    s.go_platforms_dirty = false
     apply_msg(mut s, .PathPicked { target: "global_notif:sub", path: "C:/Sounds/sub.wav" }, mut cmds)
-    assert s.go_platforms_dirty
     assert s.global_notifications.get_view("sub") is .Some(gn) && gn.sound_file == "C:/Sounds/sub.wav"
-
-    s.go_platforms_dirty = false
     apply_msg(mut s, .PathPicked { target: "plat_notif:0:cheer", path: "C:/Sounds/cheer.wav" }, mut cmds)
-    assert s.go_platforms_dirty
     assert s.platforms[0].notifications.get_view("cheer") is .Some(pn) && pn.sound_file == "C:/Sounds/cheer.wav"
 
     // Clear resets field and hides Clear button in UI

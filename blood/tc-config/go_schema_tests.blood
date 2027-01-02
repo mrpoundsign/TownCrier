@@ -592,7 +592,7 @@ fn sample_full_go_json() -> str {
 }
 
 test "full 23-section Go config decode with nulls, pointers, arbitrary settings, and nested bot actions" {
-    let loaded = match (decode_go_config_lossless(sample_full_go_json())) {
+    let loaded = match (decode_app_config_lossless(sample_full_go_json())) {
         .Ok(v) => v
         .Err(e) => {
             assert false
@@ -709,13 +709,13 @@ test "lossless merge preserves unknown keys, trusted_native extras, and spatial_
         let path = "/merge/config.json"
         std.sys.write_text(path, sample_full_go_json())?
 
-        let loaded = load_go_config_safe(path)
+        let loaded = load_app_config_safe(path)
         assert loaded.load_error.is_none()
         assert loaded.from_existing_file
 
         let updated = loaded.config.clone()
         updated.audio.volume = 0.42f32
-        let saved = match (save_go_config_safe(path, loaded, updated)) {
+        let saved = match (save_app_config_safe(path, loaded, updated)) {
             .Ok(v) => v
             .Err(e) => {
                 assert false
@@ -740,7 +740,7 @@ test "lossless merge preserves unknown keys, trusted_native extras, and spatial_
         // Explicit spatial_audio edit IS written while preserving unknown spatial key
         let updated2 = saved.config.clone()
         updated2.audio.spatial_audio.stage_width_deg = 60.0f32
-        let _ = match (save_go_config_safe(path, saved, updated2)) {
+        let _ = match (save_app_config_safe(path, saved, updated2)) {
             .Ok(v) => v
             .Err(e) => {
                 assert false
@@ -754,7 +754,7 @@ test "lossless merge preserves unknown keys, trusted_native extras, and spatial_
 }
 
 test "cleared secrets are never written in plaintext and removed map keys stay deleted" {
-    let loaded = match (decode_go_config_lossless(sample_full_go_json())) {
+    let loaded = match (decode_app_config_lossless(sample_full_go_json())) {
         .Ok(v) => v
         .Err(e) => {
             assert false
@@ -775,7 +775,7 @@ test "cleared secrets are never written in plaintext and removed map keys stay d
     let _ = cfg.plugins.trusted_native.remove("crowddj")
     let _ = cfg.viewers.remove("twitch:alice")
 
-    let merged = encode_go_config_merged(cfg, loaded.raw_json, true)
+    let merged = encode_app_config_merged(cfg, loaded.raw_json, true)
     assert !merged.contains("ws-secret-token")
     assert !merged.contains("remote-secret-token")
     assert !merged.contains("legacy-tr-secret")
@@ -791,32 +791,32 @@ test "parse-error write-guard refuses to overwrite corrupt config.json" {
         let corrupt = "{ not valid json !!!"
         std.sys.write_text(path, corrupt)?
 
-        let loaded = load_go_config_safe(path)
+        let loaded = load_app_config_safe(path)
         assert loaded.from_existing_file
         assert loaded.load_error.is_some()
 
-        let res = save_go_config_safe(path, loaded, default_go_config())
+        let res = save_app_config_safe(path, loaded, default_app_config())
         assert res.is_err()
         assert std.sys.Fs.read_text(path)? == corrupt
         assert !std.sys.Fs.exists("${path}.pre-blood.bak")?
     }
 }
 
-test "pre-blood.bak created once and never clobbered, plus 5-backup rotation" {
+test "5-backup rotation preserves recent snapshots without creating .pre-blood.bak" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/bak")?
         let path = "/bak/config.json"
         let original = "{\n  \"version\": 2,\n  \"websocket\": { \"port\": 8765 },\n  \"orig_marker\": true\n}\n"
         std.sys.write_text(path, original)?
 
-        let loaded = load_go_config_safe(path)
+        let loaded = load_app_config_safe(path)
         assert loaded.load_error.is_none()
 
         let i: i64 = 1
         while (i <= 7) {
             let next = loaded.config.clone()
             next.websocket.port = 19000 + i
-            loaded = match (save_go_config_safe(path, loaded, next)) {
+            loaded = match (save_app_config_safe(path, loaded, next)) {
                 .Ok(v) => v
                 .Err(e) => {
                     assert false
@@ -825,14 +825,14 @@ test "pre-blood.bak created once and never clobbered, plus 5-backup rotation" {
             }
             i += 1
         }
-        assert std.sys.Fs.read_text("${path}.pre-blood.bak")? == original
+        assert !std.sys.Fs.exists("${path}.pre-blood.bak")?
         assert std.sys.Fs.exists("${path}.bak.1")?
         assert std.sys.Fs.exists("${path}.bak.5")?
         assert !std.sys.Fs.exists("${path}.bak.6")?
 
-        let bak1 = load_go_config_safe("${path}.bak.1")
+        let bak1 = load_app_config_safe("${path}.bak.1")
         assert bak1.config.websocket.port == 19006
-        let cur = load_go_config_safe(path)
+        let cur = load_app_config_safe(path)
         assert cur.config.websocket.port == 19007
     }
 }
@@ -840,7 +840,7 @@ test "pre-blood.bak created once and never clobbered, plus 5-backup rotation" {
 test "missing file returns defaults with no load error" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/empty")?
-        let loaded = load_go_config_safe("/empty/config.json")
+        let loaded = load_app_config_safe("/empty/config.json")
         assert !loaded.from_existing_file
         assert loaded.load_error.is_none()
         assert loaded.raw_json.is_none()
@@ -858,7 +858,7 @@ test "import_legacy_blood_config_json migrates FullConfig and preserves Go-only 
     full.plugins.pin_native("myplug", "deadbeef")
     let raw_full = std.json.encode(full)
 
-    let go_cfg = default_go_config()
+    let go_cfg = default_app_config()
     go_cfg.bot.enabled = true
     go_cfg.audio.spatial_audio.stage_width_deg = 66.0f32
     assert import_legacy_blood_config_json(raw_full, mut go_cfg).is_ok()
@@ -872,8 +872,8 @@ test "import_legacy_blood_config_json migrates FullConfig and preserves Go-only 
     assert go_cfg.audio.spatial_audio.stage_width_deg == 66.0f32
 }
 
-test "smart_gender_voices omitted decodes to false while default_go_config stays true" {
-    let def_cfg = default_go_config()
+test "smart_gender_voices omitted decodes to false while default_app_config stays true" {
+    let def_cfg = default_app_config()
     assert def_cfg.global_chat_rules.smart_gender_voices
 
     let raw = """
@@ -886,7 +886,7 @@ test "smart_gender_voices omitted decodes to false while default_go_config stays
   }
 }
 """
-    let loaded = match (decode_go_config_lossless(raw)) {
+    let loaded = match (decode_app_config_lossless(raw)) {
         .Ok(v) => v
         .Err(e) => {
             assert false
@@ -894,7 +894,7 @@ test "smart_gender_voices omitted decodes to false while default_go_config stays
         }
     }
     assert !loaded.config.global_chat_rules.smart_gender_voices
-    let out = encode_go_config_merged(loaded.config, loaded.raw_json, true)
+    let out = encode_app_config_merged(loaded.config, loaded.raw_json, true)
     assert !out.contains("\"smart_gender_voices\"")
 }
 
@@ -923,7 +923,7 @@ test "override_rules true preserved and notifications not spuriously backfilled 
   }
 }
 """
-    let loaded = match (decode_go_config_lossless(raw)) {
+    let loaded = match (decode_app_config_lossless(raw)) {
         .Ok(v) => v
         .Err(e) => {
             assert false
@@ -940,7 +940,7 @@ test "override_rules true preserved and notifications not spuriously backfilled 
     assert tw.overrides.override_rules
     assert tw.notifications.len() >= 10
 
-    let noop = encode_go_config_merged(loaded.config, loaded.raw_json, true)
+    let noop = encode_app_config_merged(loaded.config, loaded.raw_json, true)
     assert noop.contains("\"override_rules\": true")
     assert noop.contains("\"follow\"")
     assert !noop.contains("\"sub_upgrade\"")
@@ -962,7 +962,7 @@ test "override_rules true preserved and notifications not spuriously backfilled 
         template: "Custom: {message}"
     })
     edited.platforms.insert("twitch", tw_ed)
-    let out_ed = encode_go_config_merged(edited, loaded.raw_json, true)
+    let out_ed = encode_app_config_merged(edited, loaded.raw_json, true)
     assert out_ed.contains("\"announcement\"")
     assert out_ed.contains("Custom: {message}")
 }
@@ -1014,14 +1014,14 @@ test "omitempty drops zero scalars on Go structs while preserving plugin arbitra
   }
 }
 """
-    let loaded = match (decode_go_config_lossless(raw)) {
+    let loaded = match (decode_app_config_lossless(raw)) {
         .Ok(v) => v
         .Err(e) => {
             assert false
             return
         }
     }
-    let out = encode_go_config_merged(loaded.config, loaded.raw_json, true)
+    let out = encode_app_config_merged(loaded.config, loaded.raw_json, true)
     // Zero omitempty scalars on Go structs must stay omitted
     assert !out.contains("\"use_host_theme\"")
     assert !out.contains("\"hide_card_borders\"")
@@ -1049,7 +1049,7 @@ test "global_notifications and notification_overrides round-trip and default emp
   }
 }
 """
-    let loaded_absent = match (decode_go_config_lossless(absent_raw)) {
+    let loaded_absent = match (decode_app_config_lossless(absent_raw)) {
         .Ok(v) => v
         .Err(e) => {
             assert false
@@ -1084,7 +1084,7 @@ test "global_notifications and notification_overrides round-trip and default emp
     assert encoded_pop.contains("\"global_notifications\"")
     assert encoded_pop.contains("\"notification_overrides\"")
 
-    let rt = match (decode_go_config_lossless(encoded_pop)) {
+    let rt = match (decode_app_config_lossless(encoded_pop)) {
         .Ok(v) => v
         .Err(e) => {
             assert false
@@ -1109,7 +1109,7 @@ test "global_notifications and notification_overrides round-trip and default emp
     }
     assert tw_rt.notification_overrides == ["follow", "sub"]
 
-    let merged_pop = encode_go_config_merged(populated, loaded_absent.raw_json, true)
+    let merged_pop = encode_app_config_merged(populated, loaded_absent.raw_json, true)
     assert merged_pop.contains("\"global_notifications\"")
     assert merged_pop.contains("{user} followed globally!")
     assert merged_pop.contains("\"notification_overrides\"")

@@ -1073,7 +1073,7 @@ pub fn bot_var_key_picker_items(s: DesktopState) -> Vec<tc_kit.PickerItem> {
             })
         }
     }
-    for gv in s.loaded_go_config.config.bot.variables {
+    for gv in s.loaded_config.config.bot.variables {
         let nm = gv.name.trim()
         let sc = clean_bot_scope_label(gv.scope)
         if (nm.is_empty() || seen.contains("${sc}:${nm}")) { continue }

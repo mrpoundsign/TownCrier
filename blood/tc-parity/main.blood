@@ -48,7 +48,7 @@ fn verify_go_config_fixtures(dir: str) -> u64 needs { std.sys.Fs, std.sys.Stdio 
 
     // 9a. full_go_config.json lossless no-op round-trip
     let full_path = "${dir}/full_go_config.json"
-    let loaded = tc_config.load_go_config_safe(full_path)
+    let loaded = tc_config.load_app_config_safe(full_path)
     if (loaded.load_error is .Some(err)) {
         std.sys.Stdio.write_out("go_config_full: FAIL load_error=${err}\n")?
         return 1u64
@@ -61,7 +61,7 @@ fn verify_go_config_fixtures(dir: str) -> u64 needs { std.sys.Fs, std.sys.Stdio 
         loaded.config.plugins.approved_export_paths.len() == 2u64 &&
         loaded.config.plugins.trusted_native.len() == 2u64 &&
         loaded.config.bot.actions.len() == 2u64
-    let noop_json = tc_config.encode_go_config_merged(loaded.config, loaded.raw_json, true)
+    let noop_json = tc_config.encode_app_config_merged(loaded.config, loaded.raw_json, true)
     std.sys.write_text("${dir}/roundtrip_noop.json", noop_json)?
     let has_unknowns = noop_json.contains("_future_go_field") &&
         noop_json.contains("_future_audio_field") &&
@@ -85,7 +85,7 @@ fn verify_go_config_fixtures(dir: str) -> u64 needs { std.sys.Fs, std.sys.Stdio 
         allowed: true
     })
     edited.safety.blocked_words.push("newbadword")
-    let edited_json = tc_config.encode_go_config_merged(edited, loaded.raw_json, true)
+    let edited_json = tc_config.encode_app_config_merged(edited, loaded.raw_json, true)
     std.sys.write_text("${dir}/roundtrip_edited.json", edited_json)?
     let edit_ok = edited_json.contains("\"newbadword\"") &&
         edited_json.contains("\"twitch:charlie\"") &&
@@ -94,7 +94,7 @@ fn verify_go_config_fixtures(dir: str) -> u64 needs { std.sys.Fs, std.sys.Stdio 
     if (!edit_ok) { failures += 1u64 }
 
     // 9c. null_slices_go_config.json null-safe decode
-    let null_loaded = tc_config.load_go_config_safe("${dir}/null_slices_go_config.json")
+    let null_loaded = tc_config.load_app_config_safe("${dir}/null_slices_go_config.json")
     let null_ok = (null_loaded.load_error is .None) && null_loaded.from_existing_file && null_loaded.config.platforms.len() == 4u64
     std.sys.Stdio.write_out("go_config_null_slices: platforms=${null_loaded.config.platforms.len()} ok=${null_ok}\n")?
     if (!null_ok) {
