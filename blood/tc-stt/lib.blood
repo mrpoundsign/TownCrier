@@ -543,6 +543,77 @@ pub fn PartialAccumulator.reset(mut a: PartialAccumulator, clear_preroll: bool) 
     }
 }
 
+pub const DEFAULT_VAD_SOFT_ROLLOVER_SEC: i64 = 21600 // 6h @ 16 kHz = 345,600,000 samples (~16% of INT32_MAX)
+pub const DEFAULT_VAD_HARD_ROLLOVER_SEC: i64 = 86400 // 24h @ 16 kHz = 1,382,400,000 samples (< INT32_MAX)
+pub const DEFAULT_VAD_QUIET_WINDOW_MS: i64 = 1000 // 1s @ 16 kHz = 16,000 consecutive non-speech samples
+
+@derive(Eq, Show)
+pub enum VadRolloverAction {
+    None
+    SoftReset
+    HardFlushAndReset
+}
+
+/// Tracks samples fed into sherpa-onnx's Silero VoiceActivityDetector since its last reset
+/// to prevent sherpa-onnx v1.13.8's signed int32 CircularBuffer::head_/tail_ overflow
+/// (~37h 16m 57.7s at 16 kHz -> native SIGSEGV).
+pub struct VadRolloverTracker {
+    pub sample_rate: u32 = 16000
+    pub soft_limit_samples: i64 = 345600000
+    pub hard_limit_samples: i64 = 1382400000
+    pub quiet_window_samples: i64 = 16000
+    pub samples_since_reset: i64 = 0
+    pub quiet_samples: i64 = 0
+}
+
+pub fn VadRolloverTracker.new(
+    sample_rate_in: u32,
+    soft_sec_in: i64,
+    hard_sec_in: i64,
+    quiet_ms_in: i64,
+) -> VadRolloverTracker {
+    let sr = if (sample_rate_in == 0u32) { 16000u32 } else { sample_rate_in }
+    let soft_sec = if (soft_sec_in <= 0) { DEFAULT_VAD_SOFT_ROLLOVER_SEC } else { soft_sec_in }
+    let hard_sec_raw = if (hard_sec_in <= 0) { DEFAULT_VAD_HARD_ROLLOVER_SEC } else { hard_sec_in }
+    let hard_sec = std.num.max<i64>(hard_sec_raw, soft_sec)
+    let quiet_ms = if (quiet_ms_in <= 0) { DEFAULT_VAD_QUIET_WINDOW_MS } else { quiet_ms_in }
+    let sr_i = sr.to_i64()
+    VadRolloverTracker {
+        sample_rate: sr
+        soft_limit_samples: soft_sec * sr_i
+        hard_limit_samples: hard_sec * sr_i
+        quiet_window_samples: std.num.max<i64>(1, (sr_i * quiet_ms) / 1000)
+        samples_since_reset: 0
+        quiet_samples: 0
+    }
+}
+
+pub fn VadRolloverTracker.reset(mut t: VadRolloverTracker) {
+    t.samples_since_reset = 0
+    t.quiet_samples = 0
+}
+
+pub fn VadRolloverTracker.observe(
+    mut t: VadRolloverTracker,
+    chunk_samples: i64,
+    in_speech: bool,
+) -> VadRolloverAction {
+    if (chunk_samples <= 0) { return .None }
+    t.samples_since_reset += chunk_samples
+    if (in_speech) {
+        t.quiet_samples = 0
+    } else {
+        t.quiet_samples += chunk_samples
+    }
+    if (t.hard_limit_samples > 0 && t.samples_since_reset >= t.hard_limit_samples) {
+        return .HardFlushAndReset
+    }
+    if (t.soft_limit_samples > 0 && t.samples_since_reset >= t.soft_limit_samples && !in_speech && t.quiet_samples >= t.quiet_window_samples) {
+        return .SoftReset
+    }
+    .None
+}
+
 // =========================================================================
 // Wake-word Voice Triggers
 // =========================================================================
@@ -1037,4 +1108,59 @@ test "RMS energy rejects single-sample click, enforces voiced-only min_speech_ms
     assert ep2.push_chunk(cfg50, voice200.view_of(), 1000u32, 100) is .None
     assert ep2.preroll_cap == 50u64
     assert ep2.utt_buf.len() == 250u64 // 50 resized preroll + 200 voice
+}
+
+test "VadRolloverTracker defaults match 16 kHz thresholds and clamp hard < soft" {
+    let def = VadRolloverTracker.new(0u32, 0, 0, 0)
+    assert def.sample_rate == 16000u32
+    assert def.soft_limit_samples == 345600000
+    assert def.hard_limit_samples == 1382400000
+    assert def.quiet_window_samples == 16000
+    assert def.samples_since_reset == 0
+    assert def.quiet_samples == 0
+
+    let clamped = VadRolloverTracker.new(1000u32, 10, 4, 500)
+    assert clamped.soft_limit_samples == 10000
+    assert clamped.hard_limit_samples == 10000
+    assert clamped.quiet_window_samples == 500
+}
+
+test "VadRolloverTracker defers soft reset until quiet window and resets on speech or hard limit" {
+    // 1000 Hz: soft = 10s (10000), hard = 20s (20000), quiet = 1000ms (1000)
+    let tr = VadRolloverTracker.new(1000u32, 10, 20, 1000)
+
+    // Non-positive chunk is a safe no-op
+    assert tr.observe(0, false) == .None
+    assert tr.observe(-50, false) == .None
+    assert tr.samples_since_reset == 0
+    assert tr.quiet_samples == 0
+
+    // Below soft limit: stays .None even after prolonged silence > quiet window
+    assert tr.observe(9000, false) == .None
+    assert tr.quiet_samples == 9000
+
+    // Reach soft limit while in speech: deferred so active speech is not cut off
+    assert tr.observe(1500, true) == .None
+    assert tr.samples_since_reset == 10500
+    assert tr.quiet_samples == 0
+
+    // Quiet window starts, then interrupted by speech -> quiet_samples resets to 0
+    assert tr.observe(600, false) == .None
+    assert tr.quiet_samples == 600
+    assert tr.observe(200, true) == .None
+    assert tr.quiet_samples == 0
+
+    // Accumulate partial silence (< 1000) -> still .None; reach >= 1000 -> .SoftReset
+    assert tr.observe(999, false) == .None
+    assert tr.observe(1, false) == .SoftReset
+
+    // Reset zeroes both counters and resumes returning .None
+    tr.reset()
+    assert tr.samples_since_reset == 0
+    assert tr.quiet_samples == 0
+    assert tr.observe(1000, false) == .None
+
+    // Continuous speech crossing hard limit triggers .HardFlushAndReset
+    assert tr.observe(18999, true) == .None
+    assert tr.observe(1, true) == .HardFlushAndReset
 }

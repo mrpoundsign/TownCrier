@@ -294,6 +294,7 @@ pub struct TownCrierPaths {
     pub plugins_dir: str
     pub plugin_kv_db_path: str
     pub events_db_path: str
+    pub log_path: str = ""
     pub legacy_events_db_path: str
     pub backups_dir: str
     pub exports_dir: str
@@ -358,6 +359,7 @@ pub fn resolve_towncrier_paths_full(
         plugins_dir: "${base}/plugins"
         plugin_kv_db_path: "${base}/plugins/plugins_kv.db"
         events_db_path: "${base}/logs/events.db"
+        log_path: "${base}/logs/towncrier.log"
         legacy_events_db_path: legacy_events
         backups_dir: "${base}/backups"
         exports_dir: "${base}/exports"

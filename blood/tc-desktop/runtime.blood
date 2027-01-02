@@ -303,6 +303,57 @@ fn push_toast(tx: std.sync.Sink<BackendEvent>, msg: str, is_err: bool) {
     let _ = tx.try_send(.Toast { msg: msg.clone(), is_err: is_err })
 }
 
+fn pad2_i64(v: i64) -> str {
+    if (v < 10) { "0${v}" } else { "${v}" }
+}
+
+fn pad3_i64(v: i64) -> str {
+    if (v < 10) { "00${v}" }
+    else if (v < 100) { "0${v}" }
+    else { "${v}" }
+}
+
+fn pad4_i64(v: i64) -> str {
+    if (v < 10) { "000${v}" }
+    else if (v < 100) { "00${v}" }
+    else if (v < 1000) { "0${v}" }
+    else { "${v}" }
+}
+
+pub fn format_log_utc_prefix(wall_ms: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns: wall_ms * 1_000_000 })
+    let ms = dt.time.nano.to_i64() / 1_000_000
+    "${pad4_i64(dt.date.year.to_i64())}/${pad2_i64(dt.date.month.to_i64())}/${pad2_i64(dt.date.day.to_i64())} ${pad2_i64(dt.time.hour.to_i64())}:${pad2_i64(dt.time.minute.to_i64())}:${pad2_i64(dt.time.second.to_i64())}.${pad3_i64(ms)} UTC"
+}
+
+pub fn open_app_log(log_path: str) -> Option<tc_core_utils.RotatingLog> needs { std.sys.Fs, std.sys.Clock } {
+    let clean = log_path.trim()
+    if (clean.is_empty()) { return .None }
+    try {
+        .Some(tc_core_utils.RotatingLog.open(tc_core_utils.RotatingLogOptions { path: clean })?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+pub fn append_app_log(
+    app_log: view std.sync.Shared<std.sync.Mutex<Option<tc_core_utils.RotatingLog>>>,
+    tag: str,
+    msg: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let wall_ms = std.time.wall_ns() / 1_000_000
+    let line = "${format_log_utc_prefix(wall_ms)} [${tag}] ${msg}"
+    std.sync.Shared.with_mutex(app_log) { mut opt_rl =>
+        match (std.mem.replace(mut opt_rl, .None)) {
+            .Some(rl) => {
+                let _ = rl.write_line_at(line, wall_ms) catch { std.sys.IoError { .. } => 0u64 }
+                opt_rl = .Some(rl)
+            }
+            .None => ()
+        }
+    }
+}
+
 fn close_player_opt(move opt: Option<tc_audio.PulsePlayer>) needs { std.sys.Net } {
     match (move opt) {
         .Some(old_p) => tc_audio.PulsePlayer.close(move old_p)
@@ -666,11 +717,13 @@ fn reset_mic_stt_state(
     mut endpoint: tc_stt.SttEndpointState,
     mut vad_preroll: tc_stt.VadPreRollRing,
     mut partial_acc: tc_stt.PartialAccumulator,
+    mut vad_rollover: tc_stt.VadRolloverTracker,
     silero_active: bool,
 ) needs { tc_sherpa.SherpaSys } {
     endpoint.reset()
     vad_preroll.reset()
     partial_acc.reset(true)
+    vad_rollover.reset()
     if (silero_active) { tc_sherpa.vad_reset() }
 }
 
@@ -683,6 +736,7 @@ fn sync_silero_vad_state(
     mut endpoint: tc_stt.SttEndpointState,
     mut vad_preroll: tc_stt.VadPreRollRing,
     mut partial_acc: tc_stt.PartialAccumulator,
+    mut vad_rollover: tc_stt.VadRolloverTracker,
     now_ms: i64,
 ) needs { tc_sherpa.SherpaSys, tc_proc.ProcSys } {
     if (vad_model_path.is_empty()) { return }
@@ -691,7 +745,7 @@ fn sync_silero_vad_state(
         if (want_pause_ms != active_pause_ms) {
             active_pause_ms = want_pause_ms
             silero_active = try_init_silero_vad(vad_model_path, active_pause_ms)
-            reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
+            reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, mut vad_rollover, silero_active)
         }
     } else if (now_ms - last_vad_probe_ms >= 2000) {
         last_vad_probe_ms = now_ms
@@ -699,10 +753,33 @@ fn sync_silero_vad_state(
             active_pause_ms = want_pause_ms
             silero_active = try_init_silero_vad(vad_model_path, active_pause_ms)
             if (silero_active) {
-                reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
+                reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, mut vad_rollover, silero_active)
             }
         }
     }
+}
+
+fn drain_silero_segments(
+    mut vad_preroll: tc_stt.VadPreRollRing,
+    stt_tx: std.sync.Sink<SttUtterance>,
+    now_ms: i64,
+) -> bool needs { tc_sherpa.SherpaSys } {
+    let emitted = false
+    while (tc_sherpa.vad_pop_segment_with_start() is .Some((seg_start, seg))) {
+        if (seg.len() > 0u64) {
+            let with_pre = vad_preroll.prepend_to_segment(seg_start, seg.view_of())
+            if (with_pre.len() > 0u64) {
+                emitted = true
+                let _ = stt_tx.try_send(SttUtterance {
+                    samples: with_pre
+                    sample_rate: 16000u32
+                    captured_at_ms: now_ms
+                    is_partial: false
+                })
+            }
+        }
+    }
+    emitted
 }
 
 fn process_mic_chunk(
@@ -711,6 +788,7 @@ fn process_mic_chunk(
     mut endpoint: tc_stt.SttEndpointState,
     mut vad_preroll: tc_stt.VadPreRollRing,
     mut partial_acc: tc_stt.PartialAccumulator,
+    mut vad_rollover: tc_stt.VadRolloverTracker,
     duck_bits: std.sync.Atomic<u32>,
     vad_pause_flag: std.sync.Atomic<bool>,
     vad_mode_atom: std.sync.Atomic<u64>,
@@ -722,9 +800,10 @@ fn process_mic_chunk(
     stt_pause_ms_atom: std.sync.Atomic<u64>,
     stt_tx: std.sync.Sink<SttUtterance>,
     ev_tx: std.sync.Sink<BackendEvent>,
+    app_log: view std.sync.Shared<std.sync.Mutex<Option<tc_core_utils.RotatingLog>>>,
     silero_active: bool,
     now_ms: i64,
-) needs { tc_sherpa.SherpaSys } {
+) needs { tc_sherpa.SherpaSys, std.sys.Fs, std.sys.Clock } {
     let rms = tc_stt.frame_rms(chunk)
     let peak = tc_stt.frame_peak(chunk)
     let mode_idx = vad_mode_atom.load(.Relaxed)
@@ -750,23 +829,39 @@ fn process_mic_chunk(
         partial_acc.append_chunk(chunk, cur_speech)
 
         // Drain ALL ready finalized segments with exact 300ms pre-roll prepended.
-        let emitted_final = false
-        while (tc_sherpa.vad_pop_segment_with_start() is .Some((seg_start, seg))) {
-            if (seg.len() > 0u64) {
-                let with_pre = vad_preroll.prepend_to_segment(seg_start, seg.view_of())
-                if (with_pre.len() > 0u64) {
-                    emitted_final = true
-                    let _ = stt_tx.try_send(SttUtterance {
-                        samples: with_pre
-                        sample_rate: 16000u32
-                        captured_at_ms: now_ms
-                        is_partial: false
-                    })
-                }
-            }
-        }
+        let emitted_final = drain_silero_segments(mut vad_preroll, stt_tx, now_ms)
 
         let after_speech = tc_sherpa.vad_is_speech()
+        match (vad_rollover.observe(chunk.len().to_i64(), after_speech)) {
+            .None => ()
+            .SoftReset => {
+                let samples_before = vad_rollover.samples_since_reset
+                let quiet_before = vad_rollover.quiet_samples
+                tc_sherpa.vad_reset()
+                vad_preroll.reset()
+                partial_acc.reset(false)
+                vad_rollover.reset()
+                after_speech = false
+                let elapsed_s = samples_before / 16000
+                let quiet_ms = (quiet_before * 1000) / 16000
+                append_app_log(app_log, "STT/VAD", "Periodic idle Silero VAD reset (samples=${samples_before}, elapsed=${elapsed_s}s, quiet=${quiet_ms}ms)")
+            }
+            .HardFlushAndReset => {
+                let samples_before = vad_rollover.samples_since_reset
+                tc_sherpa.vad_flush()
+                let flushed = drain_silero_segments(mut vad_preroll, stt_tx, now_ms)
+                if (flushed) {
+                    emitted_final = true
+                }
+                tc_sherpa.vad_reset()
+                vad_preroll.reset()
+                partial_acc.reset(false)
+                vad_rollover.reset()
+                after_speech = false
+                let elapsed_s = samples_before / 16000
+                append_app_log(app_log, "STT/VAD", "Hard ceiling Silero VAD flush+reset (samples=${samples_before}, elapsed=${elapsed_s}s, flushed_segment=${flushed})")
+            }
+        }
         stt_speaking = after_speech
         if (partial_acc.finish_step(emitted_final, after_speech) is .Some(snap)) {
             if (snap.len() > 0u64) {
@@ -832,8 +927,9 @@ pub fn run_mic_worker(
     stt_thresh_db_bits: std.sync.Atomic<u32>,
     stt_pause_ms_atom: std.sync.Atomic<u64>,
     vad_model_path: str,
+    app_log: view std.sync.Shared<std.sync.Mutex<Option<tc_core_utils.RotatingLog>>>,
     stop_flag: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Clock, tc_sherpa.WinAudioSys, tc_sherpa.SherpaSys, tc_proc.ProcSys } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, tc_sherpa.WinAudioSys, tc_sherpa.SherpaSys, tc_proc.ProcSys } {
     let use_win = tc_sherpa.win_audio_available()
     let win_mic_active = false
     let rec_opt: Option<tc_audio.PulseRecorder> = .None
@@ -843,6 +939,7 @@ pub fn run_mic_worker(
     let endpoint = tc_stt.SttEndpointState.new(16000u32, 300)
     let vad_preroll = tc_stt.VadPreRollRing.new(16000u32, tc_stt.DEFAULT_VAD_PREROLL_MS, tc_stt.DEFAULT_MAX_SPEECH_SEC)
     let partial_acc = tc_stt.PartialAccumulator.new(16000u32, 150, tc_stt.DEFAULT_PARTIAL_STEP_MS, tc_stt.DEFAULT_MAX_SPEECH_SEC)
+    let vad_rollover = tc_stt.VadRolloverTracker.new(16000u32, tc_stt.DEFAULT_VAD_SOFT_ROLLOVER_SEC, tc_stt.DEFAULT_VAD_HARD_ROLLOVER_SEC, tc_stt.DEFAULT_VAD_QUIET_WINDOW_MS)
     let active_pause_ms = stt_pause_ms_atom.load(.Relaxed)
     let silero_active = try_init_silero_vad(vad_model_path, active_pause_ms)
     let last_vad_probe_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
@@ -852,13 +949,13 @@ pub fn run_mic_worker(
         let loop_now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
         let cur_stt_on = stt_enabled_atom.load(.Relaxed)
         if (prev_stt_on && !cur_stt_on) {
-            reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
+            reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, mut vad_rollover, silero_active)
         }
         prev_stt_on = cur_stt_on
         sync_silero_vad_state(
             vad_model_path, stt_pause_ms_atom,
             mut active_pause_ms, mut silero_active, mut last_vad_probe_ms,
-            mut endpoint, mut vad_preroll, mut partial_acc, loop_now_ms,
+            mut endpoint, mut vad_preroll, mut partial_acc, mut vad_rollover, loop_now_ms,
         )
 
         if (use_win) {
@@ -867,7 +964,7 @@ pub fn run_mic_worker(
                     let dev_lbl = if (src_name.is_empty()) { "default" } else { src_name.clone() }
                     if (tc_sherpa.win_mic_open(src_name, 16000u32)) {
                         win_mic_active = true
-                        reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
+                        reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, mut vad_rollover, silero_active)
                         push_ev(ev_tx, .MicStatus { detail: "Mic: listening — ${dev_lbl} (16 kHz)" })
                     } else {
                         win_mic_active = false
@@ -877,7 +974,7 @@ pub fn run_mic_worker(
                 .Ok(.None) => {
                     tc_sherpa.win_mic_close()
                     win_mic_active = false
-                    reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
+                    reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, mut vad_rollover, silero_active)
                     duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                     vad_pause_flag.store(false, .Release)
                     push_ev(ev_tx, .MicLevel { rms: 0.0, peak: 0.0, speaking: false })
@@ -892,7 +989,7 @@ pub fn run_mic_worker(
             }
             if (!tc_sherpa.win_mic_read_into(mut chunk, mut win_scratch)) {
                 win_mic_active = false
-                reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
+                reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, mut vad_rollover, silero_active)
                 duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                 vad_pause_flag.store(false, .Release)
                 push_ev(ev_tx, .MicStatus { detail: "Mic: disconnected" })
@@ -904,21 +1001,21 @@ pub fn run_mic_worker(
             }
             let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
             process_mic_chunk(
-                chunk.view_of(), mut gate, mut endpoint, mut vad_preroll, mut partial_acc,
+                chunk.view_of(), mut gate, mut endpoint, mut vad_preroll, mut partial_acc, mut vad_rollover,
                 duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom,
-                stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, silero_active, now_ms,
+                stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, app_log, silero_active, now_ms,
             )
             continue
         }
 
         match (rec_rx.try_recv()) {
             .Ok(.Some(next_r)) => {
-                reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
+                reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, mut vad_rollover, silero_active)
                 close_rec_opt(std.mem.replace(mut rec_opt, .Some(move next_r)))
                 push_ev(ev_tx, .MicStatus { detail: "Mic: listening (16 kHz)" })
             }
             .Ok(.None) => {
-                reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
+                reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, mut vad_rollover, silero_active)
                 close_rec_opt(std.mem.replace(mut rec_opt, .None))
                 duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                 vad_pause_flag.store(false, .Release)
@@ -935,7 +1032,7 @@ pub fn run_mic_worker(
                 let ok = r.read_chunk(mut chunk)
                 if (!ok) {
                     tc_audio.PulseRecorder.close(move r)
-                    reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
+                    reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, mut vad_rollover, silero_active)
                     push_ev(ev_tx, .MicStatus { detail: "Mic: disconnected" })
                     duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                     vad_pause_flag.store(false, .Release)
@@ -948,9 +1045,9 @@ pub fn run_mic_worker(
                 }
                 let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
                 process_mic_chunk(
-                    chunk.view_of(), mut gate, mut endpoint, mut vad_preroll, mut partial_acc,
+                    chunk.view_of(), mut gate, mut endpoint, mut vad_preroll, mut partial_acc, mut vad_rollover,
                     duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom,
-                    stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, silero_active, now_ms,
+                    stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, app_log, silero_active, now_ms,
                 )
             }
             .None => std.sys.Clock.sleep(std.time.millis(50))
@@ -1264,6 +1361,7 @@ pub struct RuntimeInitConfig {
     pub models_root: str = ""
     pub whisper_helper_path: str = ""
     pub events_db_path: str = ""
+    pub log_path: str = ""
     pub config_path: str = ""
     pub backups_dir: str = ""
     pub exports_dir: str = ""
@@ -1903,9 +2001,24 @@ pub fn run_tts_worker(
                     }
                     .ExportBackupZip(cfg_json) => {
                         let db_bytes: Vec<u8> = if (!init_cfg.events_db_path.is_empty()) {
-                            std.sys.Fs.read(init_cfg.events_db_path) catch { _ => [] }
+                            std.sys.Fs.read(init_cfg.events_db_path) catch { std.sys.IoError { .. } => [] }
                         } else {
                             []
+                        }
+                        let active_log_bytes: Vec<u8> = if (!init_cfg.log_path.is_empty()) {
+                            std.sys.Fs.read(init_cfg.log_path) catch { std.sys.IoError { .. } => [] }
+                        } else {
+                            []
+                        }
+                        let rotated_logs: Vec<tc_core_utils.BackupEntry> = []
+                        if (!init_cfg.log_path.is_empty()) {
+                            let bpaths = tc_core_utils.list_backup_log_files(init_cfg.log_path)
+                            for bp in bpaths {
+                                let bdata: Vec<u8> = std.sys.Fs.read(bp) catch { std.sys.IoError { .. } => [] }
+                                if (bdata.len() > 0u64) {
+                                    rotated_logs.push(tc_core_utils.BackupEntry { name: bp.clone(), content: bdata })
+                                }
+                            }
                         }
                         let os_name = if (std.os.target() == .Windows) { "windows" } else if (std.os.target() == .MacOs) { "darwin" } else { "linux" }
                         let manifest = tc_core_utils.SupportManifest {
@@ -1917,7 +2030,7 @@ pub fn run_tts_worker(
                             db_schema_version: 4
                         }
                         try {
-                            let (z, inc) = tc_core_utils.build_support_backup_zip(cfg_json, db_bytes.view_of(), [], [], "", manifest)?
+                            let (z, inc) = tc_core_utils.build_support_backup_zip(cfg_json, db_bytes.view_of(), active_log_bytes.view_of(), rotated_logs.view_of(), "", manifest)?
                             let out = "${init_cfg.backups_dir}/towncrier-backup.zip"
                             let ok = write_bytes_to_disk(out, z.view_of())
                             push_toast(ev_tx, if (ok) { "Support backup ZIP (${inc.len()} files) -> ${out}" } else { "Failed writing backup ZIP" }, !ok)

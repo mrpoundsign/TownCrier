@@ -798,3 +798,34 @@ test "live log preset edit, create, and delete persist show_stt=false across sav
         assert s5.platforms[tt_idx].tikfinity_ws_url == "ws://127.0.0.1:21214/"
     }
 }
+
+test "app_log resolves log_path and writes formatted UTC lines via RotatingLog" {
+    let def_paths = resolve_towncrier_paths_full("/cfg", "/data", "/cache", "")
+    assert def_paths.log_path == "/cfg/com.github.mrpoundsign.towncrier/logs/towncrier.log"
+    let iso_paths = resolve_towncrier_paths_full("/cfg", "/data", "/cache", "/tmp/iso-tc")
+    assert iso_paths.log_path == "/tmp/iso-tc/logs/towncrier.log"
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let none_opt = open_app_log("")
+        assert none_opt is .None
+        let none_log = std.sync.Shared.new_mutex(none_opt)
+        append_app_log(none_log, "STT/VAD", "noop on disabled log")
+        std.sync.Shared.release_mutex(move none_log)
+
+        let log_p = "/tmp/test-logs/towncrier.log"
+        let opened = open_app_log(log_p)
+        assert opened is .Some(_)
+        let app_log = std.sync.Shared.new_mutex(opened)
+        append_app_log(app_log, "STT/VAD", "Periodic idle Silero VAD reset (samples=345600000, elapsed=21600s, quiet=1000ms)")
+        std.sync.Shared.release_mutex(move app_log)
+
+        let contents_res: Result<str, str> = try {
+            .Ok(std.sys.Fs.read_text(log_p)?)
+        } catch {
+            std.sys.IoError { .. } => .Err("io error reading log file")
+            Malformed { .. } => .Err("malformed utf-8 in log file")
+        }
+        let .Ok(contents) = contents_res else { assert false; return }
+        assert contents.contains("UTC [STT/VAD] Periodic idle Silero VAD reset (samples=345600000, elapsed=21600s, quiet=1000ms)")
+    }
+}

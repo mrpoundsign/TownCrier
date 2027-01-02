@@ -1669,6 +1669,7 @@ pub fn main() -> u8 {
             models_root: mroot.clone()
             whisper_helper_path: whisper_helper_bin.clone()
             events_db_path: db_path.clone()
+            log_path: paths.log_path.clone()
             config_path: cfg_path.clone()
             backups_dir: paths.backups_dir.clone()
             exports_dir: paths.exports_dir.clone()
@@ -1864,6 +1865,8 @@ pub fn main() -> u8 {
             models_root: mroot
             whisper_helper_path: whisper_helper_bin
         })
+        let app_log = std.sync.Shared.new_mutex(open_app_log(paths.log_path.clone()))
+        append_app_log(app_log, "App", "=== TownCrier (Blood) Started (Log: ${paths.log_path}) ===")
 
         // Sync dropdown indices from persisted device names right after initial enumeration
         s.selected_sink_idx = sync_idx_by_name(s.audio_sinks.view_of(), s.selected_sink)
@@ -1933,7 +1936,9 @@ pub fn main() -> u8 {
             let mic_task = fork {
                 let m_ev = std.sync.Sink.share(ev_tx)
                 let m_stt = std.sync.Sink.share(stt_tx)
-                run_mic_worker(rec_ch, win_mic_ch, m_stt, m_ev, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, vad_model_path.clone(), stop_flag)
+                let m_log = app_log.share()
+                run_mic_worker(rec_ch, win_mic_ch, m_stt, m_ev, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, vad_model_path.clone(), m_log, stop_flag)
+                std.sync.Shared.release_mutex(move m_log)
                 std.sync.Sink.release(move m_ev)
                 std.sync.Sink.release(move m_stt)
             }
@@ -3185,6 +3190,8 @@ pub fn main() -> u8 {
         std.sync.Shared.release_mutex(move vocab_terms_shared)
         std.sync.Shared.release_mutex(move stt_local_shared)
         std.sync.Shared.release_mutex(move last_plugin_host_cfg_shared)
+        append_app_log(app_log, "App", "Shutting down TownCrier (Blood).")
+        std.sync.Shared.release_mutex(move app_log)
         if (use_win) { tc_sherpa.win_close() }
         0u8
     }
