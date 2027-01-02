@@ -148,8 +148,9 @@ jobs:
           $ortInfo = (Get-Item (Join-Path $stage "onnxruntime.dll")).VersionInfo
           $ortVer = if ($ortInfo.ProductVersion) { $ortInfo.ProductVersion } else { $ortInfo.FileVersion }
           Write-Host "onnxruntime.dll ProductVersion=$($ortInfo.ProductVersion) FileVersion=$($ortInfo.FileVersion)"
-          if (-not ($ortVer -like "1.24.4*" -or $ortInfo.FileVersion -like "1.24.4*")) {
-            throw "Expected onnxruntime.dll version 1.24.4*, got ProductVersion='$($ortInfo.ProductVersion)' FileVersion='$($ortInfo.FileVersion)'"
+          # Official Microsoft ORT Windows DLLs stamp ProductVersion/FileVersion as 1.24.<YYYYMMDD>.<build>.<sha>.
+          if (-not ($ortVer -like "1.24.*" -or $ortInfo.FileVersion -like "1.24.*")) {
+            throw "Expected onnxruntime.dll version 1.24.*, got ProductVersion='$($ortInfo.ProductVersion)' FileVersion='$($ortInfo.FileVersion)'"
           }
 
           $sums = @()
