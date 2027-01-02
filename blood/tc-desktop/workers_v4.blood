@@ -141,13 +141,18 @@ pub fn run_db_worker(
     db_rx: std.sync.Channel<DbCmd>,
     evlog_rpc_ch: std.sync.Channel<tc_pluginhost.EventLogBridgeReq>,
     ev_tx: std.sync.Sink<BackendEvent>,
+    app_log: view std.sync.Shared<std.sync.Mutex<Option<tc_core_utils.RotatingLog>>>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Fs, std.sys.Clock } {
     let start_ms = wall_now_ms()
     let pdb_opt: Option<PersistentDb> = if (!events_db_path.is_empty()) {
         match (PersistentDb.open(events_db_path, start_ms)) {
             .Ok(p) => .Some(move p)
-            .Err(e) => { push_toast(ev_tx, "EventLog open failed: ${e}", true); .None }
+            .Err(e) => {
+                append_app_log(app_log, "DB", "EventLog open failed (${events_db_path}): ${e}")
+                push_toast(ev_tx, "EventLog open failed: ${e}", true)
+                .None
+            }
         }
     } else {
         .None
@@ -2368,10 +2373,14 @@ test "run_db_worker serves EventLogBridgeReq live queries and sessions and close
         }
 
         let w_db_path = db_path.clone()
+        let no_log: Option<tc_core_utils.RotatingLog> = .None
+        let test_log = std.sync.Shared.new_mutex(no_log)
         scope {
             let db_task = fork {
                 let d_ev = std.sync.Sink.share(ev_tx)
-                run_db_worker(w_db_path, "", db_ch, evlog_rpc_ch, d_ev, stop_flag)
+                let d_log = test_log.share()
+                run_db_worker(w_db_path, "", db_ch, evlog_rpc_ch, d_ev, d_log, stop_flag)
+                std.sync.Shared.release_mutex(move d_log)
                 std.sync.Sink.release(move d_ev)
             }
 
@@ -2432,6 +2441,7 @@ test "run_db_worker serves EventLogBridgeReq live queries and sessions and close
         }
 
         close_kv_opt(move kv_opt)
+        std.sync.Shared.release_mutex(move test_log)
         std.sync.Sink.release(move db_tx)
         std.sync.Sink.release(move ev_tx)
         std.sync.Channel.release(move db_ch)

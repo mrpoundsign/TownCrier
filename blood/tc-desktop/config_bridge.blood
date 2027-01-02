@@ -1,11 +1,12 @@
 namespace tc_desktop
 
-// Lossless Go config.json bridge for tc-desktop:
+// Lossless settings.json bridge for tc-desktop:
 // - Uses tc_config.LoadedAppConfig (load_app_config_safe / save_app_config_safe)
+// - One-time non-destructive upgrade copy from Go's config.json -> settings.json
 // - Preserves untouched sections, unknown keys, audio.spatial_audio, plugin_settings,
 //   approved_export_paths, trusted_native metadata, and full 92-field bot sub-actions verbatim
-// - Enforces hard parse-error write-guard (never overwrites a corrupt config.json)
-// - Supports .pre-blood.bak / .bak.1..5 snapshot listing & rollback and backup ZIP import
+// - Enforces hard parse-error write-guard (never overwrites a corrupt settings.json)
+// - Supports .bak.1..5 and legacy config.json snapshot listing & rollback and backup ZIP import
 // - Scrubs/hydrates secrets via OS keyring (tc_secrets canonical Go keys)
 
 @derive(Eq, Show)
@@ -39,7 +40,7 @@ pub struct ConfigSnapshotInfo {
     pub label: str
     pub path: str
     pub size_bytes: u64
-    pub is_pre_blood: bool = false
+    pub is_legacy_config: bool = false
 }
 
 pub fn list_config_snapshots(config_path: str) -> Vec<ConfigSnapshotInfo> needs { std.sys.Fs } {
@@ -47,15 +48,19 @@ pub fn list_config_snapshots(config_path: str) -> Vec<ConfigSnapshotInfo> needs 
     if (config_path.trim().is_empty()) {
         return out
     }
-    let pre = "${config_path}.pre-blood.bak"
-    if (std.sys.Fs.exists(pre) catch { _ => false }) {
-        let sz = std.sys.Fs.read(pre) catch { _ => [] }
-        out.push(ConfigSnapshotInfo {
-            label: "Pre-Blood Snapshot (.pre-blood.bak)"
-            path: pre
-            size_bytes: sz.len()
-            is_pre_blood: true
-        })
+    let norm_cfg = normalize_path_seps(config_path.trim())
+    let parent_dir = std.path.parent(norm_cfg) catch { NotFound { .. } => "" }
+    if (!parent_dir.is_empty()) {
+        let legacy_go = "${parent_dir}/config.json"
+        if (legacy_go != norm_cfg && (std.sys.Fs.exists(legacy_go) catch { _ => false })) {
+            let sz = std.sys.Fs.read(legacy_go) catch { _ => [] }
+            out.push(ConfigSnapshotInfo {
+                label: "Original Legacy Config (config.json)"
+                path: legacy_go
+                size_bytes: sz.len()
+                is_legacy_config: true
+            })
+        }
     }
     for slot in 1u64..=tc_config.GO_MAX_CONFIG_BACKUPS {
         let p = "${config_path}.bak.${slot}"
@@ -65,7 +70,7 @@ pub fn list_config_snapshots(config_path: str) -> Vec<ConfigSnapshotInfo> needs 
                 label: "Backup #${slot} (.bak.${slot})"
                 path: p
                 size_bytes: sz.len()
-                is_pre_blood: false
+                is_legacy_config: false
             })
         }
     }
@@ -159,7 +164,7 @@ pub fn import_backup_zip_to_paths(
         }
     }
     if (parsed.database_bytes.len() > 0u64 && !paths.events_db_path.is_empty()) {
-        // Store restored event DB to blood-events.db — NEVER overwrite Go's logs/events.db!
+        // Store restored event DB to data/eventlog.db — NEVER overwrite Go's logs/events.db!
         ensure_parent_dir(paths.events_db_path)
         let _ = write_bytes_to_disk(paths.events_db_path, parsed.database_bytes.view_of())
     }
@@ -236,18 +241,69 @@ fn overlay_desktop_persisted_onto_go_config(old: DesktopPersistedConfig, mut cfg
     tc_config.normalize_go_config(mut cfg)
 }
 
-// Loads Go config.json safely with one-time fallback import from legacy blood-config.json
-// ONLY when config.json does not exist yet.
-pub fn load_app_config(paths: TownCrierPaths) -> tc_config.LoadedAppConfig needs { std.sys.Fs } {
+// Loads settings.json safely with a one-time, non-destructive upgrade copy from Go's config.json
+// (or legacy blood-config.json) ONLY when settings.json does not exist yet.
+// Returns (loaded_config, diagnostic_note).
+pub fn load_or_upgrade_app_config(paths: TownCrierPaths) -> (tc_config.LoadedAppConfig, str) needs { std.sys.Fs } {
     let loaded = tc_config.load_app_config_safe(paths.config_path)
-    if (loaded.from_existing_file || (loaded.load_error is .Some(_))) {
-        return loaded
+    if (loaded.from_existing_file) {
+        if (loaded.load_error is .Some(err)) {
+            return (loaded, "Failed loading ${paths.config_path}: ${err}")
+        }
+        return (loaded, "Loaded existing config from ${paths.config_path}")
     }
+    if (loaded.load_error is .Some(err)) {
+        return (loaded, "Failed checking ${paths.config_path}: ${err}")
+    }
+
+    let legacy_go = paths.legacy_go_config_path.trim()
+    if (!legacy_go.is_empty() && legacy_go != paths.config_path) {
+        let has_go = std.sys.Fs.exists(legacy_go) catch { _ => false }
+        if (has_go) {
+            let go_loaded = tc_config.load_app_config_safe(legacy_go)
+            if (go_loaded.load_error is .Some(err)) {
+                return (go_loaded, "Failed upgrading legacy config ${legacy_go}: ${err}")
+            }
+            if (go_loaded.from_existing_file) {
+                let enc = tc_config.encode_app_config_merged(go_loaded.config, go_loaded.raw_json, true)
+                ensure_parent_dir(paths.config_path)
+                let write_res: Result<(), str> = try {
+                    std.sys.write_text(paths.config_path, enc)?
+                    .Ok(())
+                } catch {
+                    std.sys.IoError { kind, path, .. } => .Err("io error (${kind}) writing ${path}")
+                }
+                if (write_res is .Err(werr)) {
+                    return (
+                        tc_config.LoadedAppConfig {
+                            config: go_loaded.config
+                            raw_json: .Some(enc)
+                            from_existing_file: false
+                            load_error: .None
+                        },
+                        "Loaded legacy config ${legacy_go} in memory (failed writing ${paths.config_path}: ${werr})",
+                    )
+                }
+                return (
+                    tc_config.LoadedAppConfig {
+                        config: go_loaded.config
+                        raw_json: .Some(enc)
+                        from_existing_file: true
+                        load_error: .None
+                    },
+                    "Upgraded config (non-destructive copy): ${legacy_go} -> ${paths.config_path}",
+                )
+            }
+        }
+    }
+
     let has_legacy = std.sys.Fs.exists(paths.legacy_blood_config_path) catch { _ => false }
     if (!has_legacy) {
-        return loaded
+        return (loaded, "No existing config found; starting with defaults (${paths.config_path})")
     }
-    let legacy_raw = std.sys.Fs.read_text(paths.legacy_blood_config_path) catch { _ => return loaded }
+    let legacy_raw = std.sys.Fs.read_text(paths.legacy_blood_config_path) catch {
+        _ => return (loaded, "Failed reading legacy fallback ${paths.legacy_blood_config_path}; starting with defaults")
+    }
     let cfg = tc_config.default_app_config()
     // First try DesktopPersistedConfig (actual legacy blood-config.json shape written by Blood).
     let parsed_doc: Option<std.json.Value> = try { .Some(std.json.Value.parse(legacy_raw)?) } catch { _ => .None }
@@ -258,24 +314,34 @@ pub fn load_app_config(paths: TownCrierPaths) -> tc_config.LoadedAppConfig needs
             } catch { _ => .None }
             if (old_opt is .Some(old_pc)) {
                 overlay_desktop_persisted_onto_go_config(old_pc, mut cfg)
-                return tc_config.LoadedAppConfig {
-                    config: cfg
-                    raw_json: .None
-                    from_existing_file: false
-                    load_error: .None
-                }
+                return (
+                    tc_config.LoadedAppConfig {
+                        config: cfg
+                        raw_json: .None
+                        from_existing_file: false
+                        load_error: .None
+                    },
+                    "Imported legacy config from ${paths.legacy_blood_config_path}",
+                )
             }
         }
     }
     if (tc_config.import_legacy_blood_config_json(legacy_raw, mut cfg) is .Ok(())) {
-        return tc_config.LoadedAppConfig {
-            config: cfg
-            raw_json: .None
-            from_existing_file: false
-            load_error: .None
-        }
+        return (
+            tc_config.LoadedAppConfig {
+                config: cfg
+                raw_json: .None
+                from_existing_file: false
+                load_error: .None
+            },
+            "Imported legacy config from ${paths.legacy_blood_config_path}",
+        )
     }
-    loaded
+    (loaded, "Legacy fallback ${paths.legacy_blood_config_path} unrecognized; starting with defaults")
+}
+
+pub fn load_app_config(paths: TownCrierPaths) -> tc_config.LoadedAppConfig needs { std.sys.Fs } {
+    load_or_upgrade_app_config(paths).0
 }
 
 // Scrubs any legacy plaintext secrets from AppConfig into OS keyring using Go canonical keys.

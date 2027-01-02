@@ -2027,7 +2027,7 @@ pub fn run_tts_worker(
                             os: os_name
                             arch: "amd64"
                             config_schema_version: tc_config.GO_CURRENT_VERSION
-                            db_schema_version: 4
+                            db_schema_version: 5
                         }
                         try {
                             let (z, inc) = tc_core_utils.build_support_backup_zip(cfg_json, db_bytes.view_of(), active_log_bytes.view_of(), rotated_logs.view_of(), "", manifest)?
@@ -2046,7 +2046,7 @@ pub fn run_tts_worker(
                     }
                     .ExportLogsJsonl => {
                         if (!init_cfg.events_db_path.is_empty()) {
-                            let out = "${init_cfg.exports_dir}/blood-events.jsonl"
+                            let out = "${init_cfg.exports_dir}/events.jsonl"
                             let cnt = export_events_jsonl(init_cfg.events_db_path, out)
                             push_toast(ev_tx, "Exported ${cnt} log row(s) -> ${out}", false)
                         }

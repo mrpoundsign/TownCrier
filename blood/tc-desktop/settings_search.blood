@@ -121,15 +121,15 @@ pub fn all_settings_search_entries() -> Vec<SettingsSearchEntry> {
             title: "Config Snapshots & Rollback"
             breadcrumb: "History & Backups › Backups & Recovery"
             section_badge: "Backups"
-            keywords: "config json snapshots rollback bak pre-blood recovery"
+            keywords: "config settings json snapshots rollback bak legacy recovery"
             sec: .LogsBackups
             sub_tab: 1u64
         }
         SettingsSearchEntry {
-            title: "Event Log Database Path (events.db)"
+            title: "Event Log Database Path (eventlog.db)"
             breadcrumb: "History & Backups › Backups & Recovery"
             section_badge: "Backups"
-            keywords: "db path events.db sqlite custom location file"
+            keywords: "db path eventlog.db events.db sqlite custom location file"
             sec: .LogsBackups
             sub_tab: 1u64
         }

@@ -426,9 +426,9 @@ pub fn new_docshots_state() -> DesktopState {
     s.event_retention_days = 90
     s.session_resume_window_minutes = 60
     s.config_snapshots = [
-        ConfigSnapshotInfo { label: "Pre-Blood Snapshot (.pre-blood.bak)", path: "config.json.pre-blood.bak", size_bytes: 18432u64, is_pre_blood: true }
-        ConfigSnapshotInfo { label: "Backup #1 (.bak.1)", path: "config.json.bak.1", size_bytes: 18640u64, is_pre_blood: false }
-        ConfigSnapshotInfo { label: "Backup #2 (.bak.2)", path: "config.json.bak.2", size_bytes: 18120u64, is_pre_blood: false }
+        ConfigSnapshotInfo { label: "Original Legacy Config (config.json)", path: "config.json", size_bytes: 18432u64, is_legacy_config: true }
+        ConfigSnapshotInfo { label: "Backup #1 (.bak.1)", path: "settings.json.bak.1", size_bytes: 18640u64, is_legacy_config: false }
+        ConfigSnapshotInfo { label: "Backup #2 (.bak.2)", path: "settings.json.bak.2", size_bytes: 18120u64, is_legacy_config: false }
     ]
     s.plugin_extra_paths = ["D:/StreamTools/Plugins"]
     let ps_hype: Map<str, std.json.Value> = Map.new()

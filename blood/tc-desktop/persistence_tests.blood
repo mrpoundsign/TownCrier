@@ -129,23 +129,29 @@ test "desktop persistence config, viewers, bot_vars, plugin_kv, and jsonl export
     }
 }
 
-test "wave 2: Go-compatible paths, isolated --config-dir, and clean blood-events.db schema" {
+test "wave 2: profile paths, Windows separator normalization, isolated --config-dir, and clean eventlog.db schema" {
     provide { std.sys.MemFs } {
         let def_p = resolve_towncrier_paths_from("/home/u/.config", "/home/u/.local/share", "")
         assert !def_p.isolated
-        assert def_p.config_path == "/home/u/.config/com.github.mrpoundsign.towncrier/config.json"
+        assert def_p.config_path == "/home/u/.config/com.github.mrpoundsign.towncrier/settings.json"
+        assert def_p.legacy_go_config_path == "/home/u/.config/com.github.mrpoundsign.towncrier/config.json"
         assert def_p.bot_state_db_path == "/home/u/.config/com.github.mrpoundsign.towncrier/bot_state.db"
         assert def_p.plugins_dir == "/home/u/.config/com.github.mrpoundsign.towncrier/plugins"
         assert def_p.plugin_kv_db_path == "/home/u/.config/com.github.mrpoundsign.towncrier/plugins/plugins_kv.db"
-        assert def_p.events_db_path == "/home/u/.config/com.github.mrpoundsign.towncrier/logs/events.db"
+        assert def_p.events_db_path == "/home/u/.config/com.github.mrpoundsign.towncrier/data/eventlog.db"
+        assert def_p.legacy_go_events_db_path == "/home/u/.config/com.github.mrpoundsign.towncrier/logs/events.db"
+        assert def_p.log_path == "/home/u/.config/com.github.mrpoundsign.towncrier/logs/towncrier.log"
+        assert def_p.lock_path == "/home/u/.config/com.github.mrpoundsign.towncrier/towncrier.lock"
 
         let iso_p = resolve_towncrier_paths_from("/home/u/.config", "/home/u/.local/share", "/tmp/iso-profile/")
         assert iso_p.isolated
-        assert iso_p.config_path == "/tmp/iso-profile/config.json"
+        assert iso_p.config_path == "/tmp/iso-profile/settings.json"
+        assert iso_p.legacy_go_config_path == "/tmp/iso-profile/config.json"
         assert iso_p.bot_state_db_path == "/tmp/iso-profile/bot_state.db"
         assert iso_p.plugin_kv_db_path == "/tmp/iso-profile/plugins/plugins_kv.db"
-        assert iso_p.events_db_path == "/tmp/iso-profile/logs/events.db"
-        assert iso_p.lock_path == "/tmp/iso-profile/towncrier-blood.lock"
+        assert iso_p.events_db_path == "/tmp/iso-profile/data/eventlog.db"
+        assert iso_p.legacy_go_events_db_path == "/tmp/iso-profile/logs/events.db"
+        assert iso_p.lock_path == "/tmp/iso-profile/towncrier.lock"
         assert iso_p.legacy_events_db_path.is_empty()
 
         // Production cache base aligns with Go StoreCacheDir (LOCALAPPDATA / XDG_CACHE_HOME / ~/.cache)
@@ -153,9 +159,15 @@ test "wave 2: Go-compatible paths, isolated --config-dir, and clean blood-events
         assert linux_p.avatar_cache_dir == "/home/u/.cache/com.github.mrpoundsign.towncrier/cache/avatars"
         assert linux_p.emote_cache_dir == "/home/u/.cache/com.github.mrpoundsign.towncrier/emotes"
         assert linux_p.trans_cache_path == "/home/u/.cache/com.github.mrpoundsign.towncrier/cache/trans-cache.json"
-        let win_p = resolve_towncrier_paths_full("C:/Users/u/AppData/Roaming", "C:/Users/u/AppData/Local", "C:/Users/u/AppData/Local", "")
+        let win_p = resolve_towncrier_paths_full("C:\\Users\\u\\AppData\\Roaming\\", "C:\\Users\\u\\AppData\\Local\\", "C:\\Users\\u\\AppData\\Local\\", "")
+        assert win_p.config_path == "C:/Users/u/AppData/Roaming/com.github.mrpoundsign.towncrier/settings.json"
+        assert win_p.legacy_go_config_path == "C:/Users/u/AppData/Roaming/com.github.mrpoundsign.towncrier/config.json"
+        assert win_p.events_db_path == "C:/Users/u/AppData/Roaming/com.github.mrpoundsign.towncrier/data/eventlog.db"
+        assert win_p.legacy_go_events_db_path == "C:/Users/u/AppData/Roaming/com.github.mrpoundsign.towncrier/logs/events.db"
+        assert win_p.log_path == "C:/Users/u/AppData/Roaming/com.github.mrpoundsign.towncrier/logs/towncrier.log"
         assert win_p.avatar_cache_dir == "C:/Users/u/AppData/Local/com.github.mrpoundsign.towncrier/cache/avatars"
         assert win_p.emote_cache_dir == "C:/Users/u/AppData/Local/com.github.mrpoundsign.towncrier/emotes"
+        assert !win_p.events_db_path.contains("\\")
         let iso_cache = resolve_towncrier_paths_full("/home/u/.config", "/home/u/.local/share", "/home/u/.cache", "/tmp/iso-profile")
         assert iso_cache.avatar_cache_dir == "/tmp/iso-profile/cache/avatars"
         assert iso_cache.emote_cache_dir == "/tmp/iso-profile/emotes"
@@ -827,5 +839,56 @@ test "app_log resolves log_path and writes formatted UTC lines via RotatingLog" 
         }
         let .Ok(contents) = contents_res else { assert false; return }
         assert contents.contains("UTC [STT/VAD] Periodic idle Silero VAD reset (samples=345600000, elapsed=21600s, quiet=1000ms)")
+    }
+}
+
+test "load_or_upgrade_app_config copies config.json -> settings.json non-destructively and re-copies after delete" {
+    provide { std.sys.MemFs } {
+        let paths = resolve_towncrier_paths_from("/cfg", "/data", "/upg-iso")
+        let legacy_json = """
+{
+  "version": 2,
+  "remote": {
+    "enabled": true,
+    "endpoint_url": "http://192.168.86.125:8770"
+  },
+  "audio": {
+    "volume": 0.65
+  },
+  "_legacy_custom_key": "preserve-me"
+}
+"""
+        std.sys.Fs.make_dir_all("/upg-iso")?
+        std.sys.write_text(paths.legacy_go_config_path, legacy_json)?
+
+        // 1. First load upgrades config.json -> settings.json while leaving config.json untouched
+        let (loaded, note) = load_or_upgrade_app_config(paths)
+        assert (loaded.load_error is .None) && loaded.from_existing_file
+        assert note.contains("Upgraded config")
+        assert loaded.config.remote.enabled
+        assert loaded.config.audio.volume == 0.65f32
+        assert std.sys.Fs.exists(paths.config_path)?
+        let copied_raw = std.sys.Fs.read_text(paths.config_path)?
+        assert copied_raw.contains("_legacy_custom_key")
+        assert std.sys.Fs.read_text(paths.legacy_go_config_path)? == legacy_json
+
+        // 2. Subsequent edits to settings.json never modify config.json
+        let ed = loaded.config.clone()
+        ed.audio.volume = 0.25f32
+        assert tc_config.save_app_config_safe(paths.config_path, loaded, ed) is .Ok(_)
+        assert std.sys.Fs.read_text(paths.legacy_go_config_path)? == legacy_json
+
+        // 3. Snapshot list exposes legacy config.json with is_legacy_config = true
+        let snaps = list_config_snapshots(paths.config_path)
+        assert snaps.len() >= 2u64
+        assert snaps[0].is_legacy_config && snaps[0].path == paths.legacy_go_config_path
+
+        // 4. Deleting settings.json re-triggers clean upgrade from untouched config.json
+        std.sys.Fs.remove(paths.config_path)?
+        let (reloaded, renote) = load_or_upgrade_app_config(paths)
+        assert (reloaded.load_error is .None) && reloaded.from_existing_file
+        assert renote.contains("Upgraded config")
+        assert reloaded.config.audio.volume == 0.65f32
+        assert std.sys.Fs.read_text(paths.legacy_go_config_path)? == legacy_json
     }
 }

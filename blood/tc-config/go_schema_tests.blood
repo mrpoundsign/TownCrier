@@ -1249,3 +1249,47 @@ test "tiktok inbound mode, debug logging, ws url normalization, and sb bridge pr
     let p_webcast = GoPlatformConfig { tiktok_inbound_mode: "webcast" }
     assert p_webcast.effective_tiktok_inbound_mode() == GO_TIKTOK_INBOUND_DIRECT
 }
+
+test "decode_app_config_lossless unwraps Go BackupBundle envelopes cleanly" {
+    let wrapped = """
+{
+  "format": "towncrier-config-backup",
+  "bundle_version": 1,
+  "app_version": "v0.5.0-beta2",
+  "schema_version": 2,
+  "exported_at": "2027-01-01T07:08:45Z",
+  "config": {
+    "version": 2,
+    "remote": {
+      "enabled": true,
+      "endpoint_url": "http://192.168.86.125:8770"
+    },
+    "audio": {
+      "volume": 0.72
+    },
+    "_future_inner": "kept"
+  }
+}
+"""
+    let loaded = match (decode_app_config_lossless(wrapped)) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert loaded.config.remote.enabled
+    assert loaded.config.remote.endpoint_url == "http://192.168.86.125:8770"
+    assert loaded.config.audio.volume == 0.72f32
+    let .Some(eff_raw) = loaded.raw_json else {
+        assert false
+        return
+    }
+    assert !eff_raw.contains("\"towncrier-config-backup\"")
+    assert !eff_raw.contains("\"bundle_version\"")
+    assert eff_raw.contains("\"_future_inner\"")
+    let reencoded = encode_app_config_merged(loaded.config, loaded.raw_json, true)
+    assert !reencoded.contains("\"towncrier-config-backup\"")
+    assert !reencoded.contains("\"bundle_version\"")
+    assert reencoded.contains("\"_future_inner\"")
+}

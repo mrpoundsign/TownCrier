@@ -870,7 +870,7 @@ pub fn draw_backups_and_snapshots_cards(s: DesktopState, mut v: ui.View<DesktopM
 
     // Backup Import/Restore (.zip) & Config Snapshots Rollback
     tc_kit.card(mut v, "cfg_snap_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "cs_h", "Backup Restore (.zip) & Config Snapshots", "Restore exported backup archives or roll back automatic .pre-blood.bak / .bak.1..5 snapshots") { mut v =>
+        tc_kit.card_header(mut v, "cs_h", "Backup Restore (.zip) & Config Snapshots", "Restore exported backup archives or roll back automatic .bak.1..5 / legacy config.json snapshots") { mut v =>
             tc_kit.btn(mut v, "cs_ref", "Refresh Snapshots", .Secondary, .Some(.Refresh), false, .RefreshConfigSnapshots)
         }
         v.col("imp_wrap", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
@@ -879,10 +879,10 @@ pub fn draw_backups_and_snapshots_cards(s: DesktopState, mut v: ui.View<DesktopM
                 draw_path_picker_row(
                     "imp_c",
                     "",
-                    "Path to towncrier-backup.zip or config.json...",
+                    "Path to towncrier-backup.zip, settings.json, or config.json...",
                     s.backup_import_path,
                     "backup_import",
-                    "Select Backup ZIP or config.json",
+                    "Select Backup ZIP or Config JSON",
                     "backup",
                     false,
                     { move t => .SetBackupImportPath(t) },
@@ -894,7 +894,7 @@ pub fn draw_backups_and_snapshots_cards(s: DesktopState, mut v: ui.View<DesktopM
         }
         tc_kit.divider(mut v, "cs_d1")
         if (s.config_snapshots.len() == 0u64) {
-            v.text("cs_emp", "No config snapshots listed yet. Click Refresh Snapshots to scan .pre-blood.bak and .bak.1..5.", muted_st)
+            v.text("cs_emp", "No config snapshots listed yet. Click Refresh Snapshots to scan .bak.1..5 and legacy config.json.", muted_st)
         } else {
             for si in 0..s.config_snapshots.len() {
                 let sn = s.config_snapshots[si]
@@ -902,8 +902,8 @@ pub fn draw_backups_and_snapshots_cards(s: DesktopState, mut v: ui.View<DesktopM
                 let sz_txt = if (kb > 0u64) { "${kb} KB" } else { "${sn.size_bytes} B" }
                 tc_kit.well(mut v, "sn_${si}", .Fill, 2.0) { mut v =>
                     v.row("r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                        if (sn.is_pre_blood) {
-                            tc_kit.badge(mut v, "pre", "PRE-BLOOD", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+                        if (sn.is_legacy_config) {
+                            tc_kit.badge(mut v, "leg", "LEGACY", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
                         }
                         v.text("lbl", sn.label, body_st)
                         v.text("sz", sz_txt, tc_kit.st_mono_muted(mut v))
@@ -917,10 +917,10 @@ pub fn draw_backups_and_snapshots_cards(s: DesktopState, mut v: ui.View<DesktopM
 
     // Custom SQLite DB Path Override
     tc_kit.card(mut v, "db_path_card", .Fill, .Hug, 8.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "dp_h", "Event Log Database Path", "Override the default logs/events.db location if syncing or storing on another drive") { mut _v => () }
+        tc_kit.card_header(mut v, "dp_h", "Event Log Database Path", "Override the default data/eventlog.db location if syncing or storing on another drive") { mut _v => () }
         draw_path_picker_row(
             "dp_c",
-            "Event Log Database Path (blank = default logs/events.db):",
+            "Event Log Database Path (blank = default data/eventlog.db):",
             "Optional custom SQLite file path...",
             s.log_db_path,
             "log_db_path",

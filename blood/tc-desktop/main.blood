@@ -1531,7 +1531,7 @@ pub fn main() -> u8 {
         let bot_state_db_path = paths.bot_state_db_path.clone()
         let plugin_kv_db_path = paths.plugin_kv_db_path.clone()
         let plugins_base_dir = paths.plugins_dir.clone()
-        let loaded = load_app_config(paths)
+        let (loaded, cfg_load_note) = load_or_upgrade_app_config(paths)
         let saved_bearer = tc_secrets.get_secret_compat(tc_secrets.KEY_REMOTE_BEARER) ?? ""
         let saved_ws_auth = tc_secrets.get_secret_compat(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN) ?? ""
         let legacy_persisted = build_cli_persisted_config(loaded.config)
@@ -1575,7 +1575,15 @@ pub fn main() -> u8 {
             }
         }
 
-        // Scrub any legacy plaintext secrets from Go config.json into OS keyring (skip saving if load_error is .Some!).
+        // Open rotating app log BEFORE EventLog open/upgrade so startup diagnostics are always captured.
+        let app_log = std.sync.Shared.new_mutex(open_app_log(paths.log_path.clone()))
+        append_app_log(app_log, "App", "=== TownCrier Started (Log: ${paths.log_path}) ===")
+        append_app_log(app_log, "Config", cfg_load_note)
+        if (loaded.load_error is .Some(cfg_err)) {
+            append_app_log(app_log, "Config", "Load error: ${cfg_err}")
+        }
+
+        // Scrub any legacy plaintext secrets from config into OS keyring (skip saving if load_error is .Some!).
         let (scrubbed_cfg, secrets_migrated) = scrub_go_config_secrets(loaded.config)
         if (secrets_migrated && (loaded.load_error is .None)) {
             if (tc_config.save_app_config_safe(cfg_path, loaded, scrubbed_cfg) is .Ok(next_loaded)) {
@@ -1597,8 +1605,19 @@ pub fn main() -> u8 {
             }
         }
         let discovered_plugins = tc_pluginhost.scan_plugins_dirs(plugins_dirs.view_of(), trusted_map)
-        let saved_feed = load_recent_events_from_db(db_path, 100)
-        let saved_sessions = load_sessions_from_db(db_path, 50)
+        let saved_feed: Vec<FeedEntry> = []
+        let saved_sessions: Vec<tc_eventlog.FullStreamSessionRow> = []
+        match (PersistentDb.open_with_legacy(db_path, paths.legacy_go_events_db_path, wall_now_ms())) {
+            .Ok(pdb) => {
+                saved_feed = pdb.load_recent(100)
+                saved_sessions = pdb.list_sessions(50)
+                pdb.close(0)
+                append_app_log(app_log, "DB", "EventLog ready at ${db_path} (sessions=${saved_sessions.len()}, recent=${saved_feed.len()})")
+            }
+            .Err(err) => {
+                append_app_log(app_log, "DB", "EventLog open/upgrade failed (dst=${db_path}, legacy=${paths.legacy_go_events_db_path}): ${err}")
+            }
+        }
         // One-time read-only viewer import fallback ONLY from legacy blood-events.db (never open Go's events.db in bsqlite)
         let legacy_viewers: Vec<ViewerRow> = []
         if (loaded.config.viewers.len() == 0u64 && !paths.legacy_events_db_path.is_empty()) {
@@ -1696,7 +1715,11 @@ pub fn main() -> u8 {
         let init_w = std.num.clamp<f32>(s.win_width, 900.0, 3840.0)
         let init_h = std.num.clamp<f32>(s.win_height, 600.0, 2160.0)
         let sh = ui.Window.open(init_w, init_h, "TownCrier (Blood)", .Dark, .Standard {})
-        if (!sh.is_open()) { return 2u8 }
+        if (!sh.is_open()) {
+            append_app_log(app_log, "App", "Failed to open main window; exiting.")
+            std.sync.Shared.release_mutex(move app_log)
+            return 2u8
+        }
         defer { sh.close() }
         if (is_win) {
             let _ = tc_sherpa.win_shell_start(true, s.hotkey_panic, s.hotkey_mode)
@@ -1865,9 +1888,6 @@ pub fn main() -> u8 {
             models_root: mroot
             whisper_helper_path: whisper_helper_bin
         })
-        let app_log = std.sync.Shared.new_mutex(open_app_log(paths.log_path.clone()))
-        append_app_log(app_log, "App", "=== TownCrier (Blood) Started (Log: ${paths.log_path}) ===")
-
         // Sync dropdown indices from persisted device names right after initial enumeration
         s.selected_sink_idx = sync_idx_by_name(s.audio_sinks.view_of(), s.selected_sink)
         s.selected_mic_idx = sync_idx_by_name(s.mic_sources.view_of(), s.selected_mic)
@@ -1969,7 +1989,9 @@ pub fn main() -> u8 {
             }
             let db_task = fork {
                 let d_ev = std.sync.Sink.share(ev_tx)
-                run_db_worker(init_cfg.events_db_path.clone(), bot_state_db_path.clone(), db_ch, evlog_rpc_ch, d_ev, stop_flag)
+                let d_log = app_log.share()
+                run_db_worker(init_cfg.events_db_path.clone(), bot_state_db_path.clone(), db_ch, evlog_rpc_ch, d_ev, d_log, stop_flag)
+                std.sync.Shared.release_mutex(move d_log)
                 std.sync.Sink.release(move d_ev)
             }
             let bot_task = fork {
@@ -2731,7 +2753,7 @@ pub fn main() -> u8 {
                             .RedactEvent(eid) => { let _ = db_tx.try_send(.RedactEvent(eid.clone())) }
                             .PruneOldLogs(_) => { let _ = db_tx.try_send(.PruneRetentionDays { days: state.log_retention_days, now_ms: state.now_ms }) }
                             .PruneLogsDays(days) => { let _ = db_tx.try_send(.PruneRetentionDays { days: days, now_ms: state.now_ms }) }
-                            .ExportLogsJsonl => { let _ = db_tx.try_send(.ExportLogsJsonl("${init_cfg.exports_dir}/blood-events.jsonl")) }
+                            .ExportLogsJsonl => { let _ = db_tx.try_send(.ExportLogsJsonl("${init_cfg.exports_dir}/events.jsonl")) }
                             .QueryLogsPage { search, platform, paid_only, limit, offset } => {
                                 let _ = db_tx.try_send(.QueryLogsPage { search: search.clone(), platform: platform.clone(), paid_only: paid_only, limit: limit, offset: offset })
                             }
@@ -3190,7 +3212,7 @@ pub fn main() -> u8 {
         std.sync.Shared.release_mutex(move vocab_terms_shared)
         std.sync.Shared.release_mutex(move stt_local_shared)
         std.sync.Shared.release_mutex(move last_plugin_host_cfg_shared)
-        append_app_log(app_log, "App", "Shutting down TownCrier (Blood).")
+        append_app_log(app_log, "App", "Shutting down TownCrier.")
         std.sync.Shared.release_mutex(move app_log)
         if (use_win) { tc_sherpa.win_close() }
         0u8

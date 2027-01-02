@@ -279,21 +279,24 @@ pub fn data_base_dir() -> str needs { std.sys.Env } {
     "${home_dir()}/.local/share"
 }
 
-// Go-compatible profile layout under <base_dir>:
-//   - config.json (shared with Go; one-time import fallback from blood-config.json)
+// Profile layout under <base_dir>:
+//   - settings.json (copied once from Go's config.json on first upgrade; Go file stays untouched)
+//   - data/eventlog.db (migrated once from Go's logs/events.db on first upgrade; logs/ is text logs only)
+//   - logs/towncrier.log (rotating text log)
 //   - bot_state.db (shared with Go)
 //   - plugins/ (shared with Go)
 //   - plugins/plugins_kv.db (shared with Go)
-//   - logs/events.db (shared with Go via pure-Blood bsqlite v5 + FTS5 + WAL)
 @derive(Eq, Show)
 pub struct TownCrierPaths {
     pub base_dir: str
     pub config_path: str
+    pub legacy_go_config_path: str = ""
     pub legacy_blood_config_path: str
     pub bot_state_db_path: str
     pub plugins_dir: str
     pub plugin_kv_db_path: str
     pub events_db_path: str
+    pub legacy_go_events_db_path: str = ""
     pub log_path: str = ""
     pub legacy_events_db_path: str
     pub backups_dir: str
@@ -305,9 +308,13 @@ pub struct TownCrierPaths {
     pub isolated: bool = false
 }
 
+fn normalize_path_seps(raw: str) -> str {
+    raw.replace("\\", "/")
+}
+
 fn trim_trailing_slashes(raw: str) -> str {
-    let s = raw.trim()
-    while (s.len() > 1u64 && (s.ends_with("/") || s.ends_with("\\"))) {
+    let s = normalize_path_seps(raw.trim())
+    while (s.len() > 1u64 && s.ends_with("/")) {
         s = s[0u64..s.len() - 1u64].clone()
     }
     s
@@ -353,12 +360,14 @@ pub fn resolve_towncrier_paths_full(
     }
     TownCrierPaths {
         base_dir: base.clone()
-        config_path: "${base}/config.json"
+        config_path: "${base}/settings.json"
+        legacy_go_config_path: "${base}/config.json"
         legacy_blood_config_path: "${base}/blood-config.json"
         bot_state_db_path: "${base}/bot_state.db"
         plugins_dir: "${base}/plugins"
         plugin_kv_db_path: "${base}/plugins/plugins_kv.db"
-        events_db_path: "${base}/logs/events.db"
+        events_db_path: "${base}/data/eventlog.db"
+        legacy_go_events_db_path: "${base}/logs/events.db"
         log_path: "${base}/logs/towncrier.log"
         legacy_events_db_path: legacy_events
         backups_dir: "${base}/backups"
@@ -366,7 +375,7 @@ pub fn resolve_towncrier_paths_full(
         trans_cache_path: "${cache_root}/trans-cache.json"
         avatar_cache_dir: "${cache_root}/avatars"
         emote_cache_dir: emote_dir
-        lock_path: "${base}/towncrier-blood.lock"
+        lock_path: "${base}/towncrier.lock"
         isolated: isolated
     }
 }
@@ -497,19 +506,34 @@ pub struct PersistentDb {
     pub session_id: i64
 }
 
-pub fn PersistentDb.open(db_path: str, now_ms: i64) -> Result<PersistentDb, str> needs { std.sys.Fs } {
-    ensure_parent_dir(db_path)
-    let db = tc_eventlog.open_or_migrate_eventlog(db_path, now_ms) catch {
-        std.sys.IoError { .. } => return .Err("open eventlog io error")
-        bsqlite.Error.Sql { .. } => return .Err("open eventlog sql error")
-        bsqlite.Error.Unsupported => return .Err("open eventlog unsupported sqlite schema")
-        bsqlite.Error.Corrupt => return .Err("open eventlog corrupt database")
-        bsqlite.Error.Busy => return .Err("open eventlog database busy")
-        bsqlite.Error.Io => return .Err("open eventlog database io error")
-        bsqlite.Error.NotFound => return .Err("open eventlog database not found")
-        _ => return .Err("open eventlog db failed")
+pub fn PersistentDb.open_with_legacy(
+    db_path: str,
+    legacy_go_db_path: str,
+    now_ms: i64,
+) -> Result<PersistentDb, str> needs { std.sys.Fs } {
+    let norm_path = normalize_path_seps(db_path)
+    ensure_parent_dir(norm_path)
+    let db = tc_eventlog.open_or_upgrade_eventlog(norm_path, legacy_go_db_path, now_ms) catch {
+        std.sys.IoError { kind, path, .. } => return .Err("open eventlog io error (${kind}) at ${path}")
+        bsqlite.Error.Sql { .. } => return .Err("open eventlog sql error at ${norm_path}")
+        bsqlite.Error.Unsupported => return .Err("open eventlog unsupported sqlite schema at ${norm_path}")
+        bsqlite.Error.Corrupt => return .Err("open eventlog corrupt database at ${norm_path}")
+        bsqlite.Error.Busy => return .Err("open eventlog database busy at ${norm_path}")
+        bsqlite.Error.Io => return .Err("open eventlog database io error at ${norm_path}")
+        bsqlite.Error.NotFound => return .Err("open eventlog database not found at ${norm_path}")
+        bsqlite.Error.Truncated => return .Err("open eventlog database truncated at ${norm_path}")
+        bsqlite.Error.InvalidHeader => return .Err("open eventlog invalid sqlite header at ${norm_path}")
+        bsqlite.Error.Constraint => return .Err("open eventlog constraint error at ${norm_path}")
+        bsqlite.Error.Mismatch => return .Err("open eventlog type mismatch at ${norm_path}")
+        bsqlite.Error.Usage => return .Err("open eventlog usage error at ${norm_path}")
+        bsqlite.Error.ResourceLimit => return .Err("open eventlog resource limit at ${norm_path}")
+        _ => return .Err("open eventlog db failed at ${norm_path}")
     }
-    .Ok(PersistentDb { db: move db, db_path: db_path.clone(), session_id: 0 })
+    .Ok(PersistentDb { db: move db, db_path: norm_path, session_id: 0 })
+}
+
+pub fn PersistentDb.open(db_path: str, now_ms: i64) -> Result<PersistentDb, str> needs { std.sys.Fs } {
+    PersistentDb.open_with_legacy(db_path, "", now_ms)
 }
 
 pub fn PersistentDb.append_event(mut pdb: PersistentDb, args: EventInsertArgs) -> bool needs { std.sys.Fs } {

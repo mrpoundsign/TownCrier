@@ -97,10 +97,10 @@ fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 fn split_db_dir_and_stem(db_path: str) -> (str, str) {
-    let flavor = std.path.host_flavor()
-    let raw_dir = std.path.parent(db_path) catch { NotFound { .. } => "." }
+    let norm = db_path.replace("\\", "/")
+    let raw_dir = std.path.parent(norm) catch { NotFound { .. } => "." }
     let dir = if (raw_dir.is_empty()) { "." } else { raw_dir }
-    let base = std.path.file_name_in(flavor, db_path) catch { NotFound { .. } => db_path.clone() }
+    let base = std.path.file_name_in(.Posix, norm) catch { NotFound { .. } => norm.clone() }
     let dot_idx: Option<u64> = .None
     let i: u64 = base.len()
     while (i > 0u64) {
@@ -976,6 +976,49 @@ pub fn open_or_migrate_eventlog(db_path: str, now_ms: i64 = 0) -> bsqlite.Databa
     move final_db
 }
 
+/// Opens the EventLog v5 database at `db_path`, performing a one-time, non-destructive
+/// read-only copy+migration from `legacy_go_db_path` (e.g. `logs/events.db`) into `db_path`
+/// (e.g. `data/eventlog.db`) ONLY when `db_path` does not yet exist (or is 0 bytes) and
+/// `legacy_go_db_path` exists and is non-empty.
+/// `legacy_go_db_path` is never modified, renamed, or backed up.
+pub fn open_or_upgrade_eventlog(
+    db_path: str,
+    legacy_go_db_path: str,
+    now_ms: i64 = 0,
+) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    ensure_parent_dir(db_path)?
+    let norm_dst = db_path.replace("\\", "/")
+    let norm_src = legacy_go_db_path.trim().replace("\\", "/")
+
+    let need_copy = !file_size_nonzero(norm_dst) &&
+        !norm_src.is_empty() &&
+        norm_src != norm_dst &&
+        file_size_nonzero(norm_src)
+
+    if (need_copy) {
+        let mig_path = "${norm_dst}.migrating"
+        try_remove_file(mig_path)?
+        try_remove_file("${mig_path}-wal")?
+        try_remove_file("${mig_path}-shm")?
+
+        let _ = build_migrated_v5_file(norm_src, mig_path)?
+
+        try_remove_file(norm_dst)?
+        try_remove_file("${norm_dst}-wal")?
+        try_remove_file("${norm_dst}-shm")?
+
+        std.sys.Fs.rename(mig_path, norm_dst)?
+        try_remove_file("${mig_path}-wal")?
+        try_remove_file("${mig_path}-shm")?
+
+        let final_db = bsqlite.Database.open_rw(norm_dst)?
+        configure_open_rw_pragmas(mut final_db)
+        return move final_db
+    }
+
+    open_or_migrate_eventlog(norm_dst, now_ms)?
+}
+
 test "backup filename format, round-trip UTC parsing, and legacy Go format" {
     // Known epoch: 2027-01-01T19:55:00Z = 1798833300000 ms
     let ts_ms: i64 = 1798833300000
@@ -1243,5 +1286,48 @@ test "check_schema_regression flags newer user_version and picks highest compati
         let .Some(cand) = reg_info.candidate else { assert false; return }
         assert cand.schema_version == 5
         assert cand.path.ends_with("events.2027-01-01-120000-v5.db")
+    }
+}
+
+test "open_or_upgrade_eventlog copies legacy Go v4 DB non-destructively into data/eventlog.db and re-imports after delete" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tc-ev-upg-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+
+        let logs_dir = std.path.join(td.path(), "logs")
+        let data_dir = std.path.join(td.path(), "data")
+        std.sys.Fs.make_dir_all(logs_dir)?
+        let legacy_path = std.path.join(logs_dir, "events.db")
+        let new_path = std.path.join(data_dir, "eventlog.db")
+        let _ = std.sys.Fs.copy_file("tc-eventlog/testdata/go_events_v4.db", legacy_path)?
+        let orig_bytes = std.sys.Fs.read(legacy_path)?
+
+        // 1. First upgrade copies legacy Go v4 DB -> data/eventlog.db (v5)
+        {
+            let db = open_or_upgrade_eventlog(new_path, legacy_path, 1798833300000)?
+            defer { bsqlite.Database.close(move db) }
+            let uv_rs = db.query("PRAGMA user_version")?
+            assert uv_rs.len() > 0u64 && cell_i64(uv_rs.cell(0, 0)) == SCHEMA_VERSION
+            let qr = query_events(mut db, QueryFilter { limit: 10, offset: 0 })?
+            assert qr.total_count > 0
+            assert fts5_table_exists(mut db)?
+        }
+
+        // Legacy Go DB must remain byte-for-byte untouched with zero backups created in logs/
+        let after_bytes = std.sys.Fs.read(legacy_path)?
+        assert after_bytes == orig_bytes
+        assert list_backup_infos(legacy_path).len() == 0u64
+
+        // 2. Deleting data/eventlog.db (+ sidecars) allows clean re-import from untouched legacy DB
+        try_remove_quiet(new_path)
+        try_remove_quiet("${new_path}-wal")
+        try_remove_quiet("${new_path}-shm")
+        {
+            let db2 = open_or_upgrade_eventlog(new_path, legacy_path, 1798833400000)?
+            defer { bsqlite.Database.close(move db2) }
+            let qr2 = query_events(mut db2, QueryFilter { limit: 10, offset: 0 })?
+            assert qr2.total_count > 0
+        }
+        assert std.sys.Fs.read(legacy_path)? == orig_bytes
     }
 }

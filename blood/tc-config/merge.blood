@@ -663,8 +663,48 @@ pub fn decode_app_config_lossless(raw: str) -> Result<LoadedAppConfig, str> {
     if (!parsed.is_object()) {
         return .Err("config JSON root must be an object")
     }
+    // Transparently unwrap Go BackupBundle envelopes ("format": "towncrier-config-backup", "config": { ... })
+    // so callers never accidentally merge defaults alongside wrapper keys.
+    let is_backup_bundle = if (parsed.get_view("format") is .Some(fmt_v)) {
+        if (fmt_v is .Str { value }) {
+            value == "towncrier-config-backup"
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let eff_raw = raw.clone()
+    let eff_inner_str: Option<str> = if (is_backup_bundle) {
+        if (parsed.get_view("config") is .Some(inner_v) && inner_v.is_object()) {
+            let iw = std.json.Writer.new()
+            write_json_value_raw(mut iw, inner_v)
+            let inner_compact = iw.finish()
+            let inner_pretty = std.json.format_pretty(inner_compact) catch { std.json.Bad { .. } => inner_compact }
+            .Some(inner_pretty)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let eff_parsed = match (eff_inner_str) {
+        .Some(inner_pretty) => {
+            let inner_parsed = try {
+                std.json.Value.parse(inner_pretty)?
+            } catch {
+                std.json.Bad { at, field, expected, found } => {
+                    let f = if (field is .Some(fnm)) { fnm.clone() } else { "<root>" }
+                    return .Err("invalid unwrapped backup config JSON at ${at} (${f}): expected ${expected}, found ${std.text.show(found)}")
+                }
+            }
+            eff_raw = inner_pretty
+            move inner_parsed
+        }
+        .None => move parsed
+    }
     let w = std.json.Writer.new()
-    write_sanitized_value(mut w, parsed, "")
+    write_sanitized_value(mut w, eff_parsed, "")
     let sanitized = w.finish()
     let cfg = try {
         std.json.decode<AppConfig>(sanitized)?
@@ -677,7 +717,7 @@ pub fn decode_app_config_lossless(raw: str) -> Result<LoadedAppConfig, str> {
     normalize_go_config(mut cfg)
     .Ok(LoadedAppConfig {
         config: cfg
-        raw_json: .Some(raw.clone())
+        raw_json: .Some(eff_raw)
         from_existing_file: true
         load_error: .None
     })
