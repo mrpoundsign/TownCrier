@@ -568,11 +568,20 @@ pub struct GoNotificationEventConfig {
     pub threshold: f64 = 0.0
 }
 
+pub const GO_TIKTOK_INBOUND_DIRECT: str = "direct"
+pub const GO_TIKTOK_INBOUND_TIKFINITY: str = "tikfinity"
+pub const GO_DEFAULT_TIKFINITY_WS_URL: str = "ws://127.0.0.1:21213/"
+
 @derive(std.Json, Eq, Show)
 pub struct GoPlatformConfig {
     pub enabled: bool = false
     pub ever_enabled: bool = false
     pub account_name: str = ""
+    pub debug_logging: bool = false
+    @std.Json(omit_empty)
+    pub tiktok_inbound_mode: str = ""
+    @std.Json(omit_empty)
+    pub tikfinity_ws_url: str = ""
     pub tikfinity_outbound_enabled: bool = false
     pub read_rules: GoReadRules = GoReadRules {}
     pub custom_reward_id: str = ""
@@ -581,6 +590,51 @@ pub struct GoPlatformConfig {
     @std.Json(omit_empty)
     pub notification_overrides: Vec<str> = []
     pub overrides: GoPlatformOverrides = GoPlatformOverrides {}
+}
+
+/// Returns "tikfinity" when tiktok_inbound_mode is case-insensitively "tikfinity", else "direct".
+pub fn GoPlatformConfig.effective_tiktok_inbound_mode(p: GoPlatformConfig) -> str {
+    if (std.text.eq_ignore_ascii_case(p.tiktok_inbound_mode.trim(), GO_TIKTOK_INBOUND_TIKFINITY)) {
+        GO_TIKTOK_INBOUND_TIKFINITY
+    } else {
+        GO_TIKTOK_INBOUND_DIRECT
+    }
+}
+
+fn is_valid_tikfinity_ws_url(raw: str) -> bool {
+    let lower = std.text.ascii_lower_str(raw)
+    let rest = if (lower.starts_with("ws://")) {
+        raw[5..raw.len()]
+    } else if (lower.starts_with("wss://")) {
+        raw[6..raw.len()]
+    } else {
+        return false
+    }
+    if (rest.is_empty()) { return false }
+    let host_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if (b == '/' || b == '?' || b == '#') {
+            host_end = i
+            break
+        }
+        if (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+            return false
+        }
+    }
+    if (host_end == 0u64) { return false }
+    let host_part = rest[0..host_end]
+    !host_part.trim().is_empty() && !host_part.starts_with(":")
+}
+
+/// Returns trimmed tikfinity_ws_url if it is a valid ws:// or wss:// URL with a host, else GO_DEFAULT_TIKFINITY_WS_URL.
+pub fn GoPlatformConfig.effective_tikfinity_ws_url(p: GoPlatformConfig) -> str {
+    let raw = p.tikfinity_ws_url.trim()
+    if (raw.is_empty() || !is_valid_tikfinity_ws_url(raw)) {
+        GO_DEFAULT_TIKFINITY_WS_URL
+    } else {
+        raw
+    }
 }
 
 @derive(std.Json, Eq, Show)
@@ -728,6 +782,7 @@ pub fn default_go_platforms() -> Map<str, GoPlatformConfig> {
     tw_notifs.insert("sub", GoNotificationEventConfig { enabled: true, template: "{user} just subscribed!" })
     tw_notifs.insert("resub", GoNotificationEventConfig { enabled: true, template: "{user} resubscribed for {months} months! {message}" })
     tw_notifs.insert("gift_sub", GoNotificationEventConfig { enabled: true, template: "{user} gifted {count} subscriptions!", threshold: 1.0 })
+    tw_notifs.insert("gift_redemption", GoNotificationEventConfig { enabled: false, template: "{user} received a gift subscription from {recipient}!", threshold: 0.0 })
     tw_notifs.insert("sub_upgrade", GoNotificationEventConfig { enabled: true, template: "{user} upgraded their subscription! {message}" })
     tw_notifs.insert("watch_streak", GoNotificationEventConfig { enabled: true, template: "{user} is on a {count} stream watch streak! {message}" })
     tw_notifs.insert("cheer", GoNotificationEventConfig { enabled: true, template: "{user} cheered {bits} bits: {message}", threshold: 100.0 })

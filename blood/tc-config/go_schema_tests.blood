@@ -947,6 +947,8 @@ test "override_rules true preserved and notifications not spuriously backfilled 
     assert !noop.contains("\"bits_badge_tier\"")
     assert !noop.contains("\"pitch\": 0")
     assert !noop.contains("\"tikfinity_outbound_enabled\"")
+    assert !noop.contains("\"debug_logging\": false")
+    assert !noop.contains("\"bridge_proxy_unmatched\"")
 
     // Modifying a backfilled default notification causes it to be emitted on save
     let edited = loaded.config.clone()
@@ -1114,4 +1116,136 @@ test "global_notifications and notification_overrides round-trip and default emp
     assert merged_pop.contains("{user} followed globally!")
     assert merged_pop.contains("\"notification_overrides\"")
     assert merged_pop.contains("\"sub\"")
+}
+
+test "twitch default gift_redemption is disabled, backfilled on load, and preserves custom config" {
+    // 1. Default config has twitch gift_redemption disabled with expected template
+    let def_cfg = default_app_config()
+    let .Some(def_tw) = def_cfg.platforms.get_view("twitch") else { assert false; return }
+    let .Some(def_gr) = def_tw.notifications.get_view("gift_redemption") else { assert false; return }
+    assert !def_gr.enabled
+    assert def_gr.template == "{user} received a gift subscription from {recipient}!"
+    assert def_gr.threshold == 0.0
+
+    // 2. Legacy config missing gift_redemption gets backfilled on load without dirtying merge output
+    let legacy_raw = """
+{
+  "version": 2,
+  "platforms": {
+    "twitch": {
+      "enabled": true,
+      "notifications": {
+        "gift_sub": {
+          "enabled": true,
+          "template": "{user} gifted {count} subscriptions!",
+          "threshold": 1
+        }
+      }
+    }
+  }
+}
+"""
+    let loaded_legacy = match (decode_app_config_lossless(legacy_raw)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let .Some(mig_tw) = loaded_legacy.config.platforms.get_view("twitch") else { assert false; return }
+    let .Some(mig_gr) = mig_tw.notifications.get_view("gift_redemption") else { assert false; return }
+    assert !mig_gr.enabled
+    assert mig_gr.template == "{user} received a gift subscription from {recipient}!"
+    assert mig_gr.threshold == 0.0
+    let noop_merge = encode_app_config_merged(loaded_legacy.config, loaded_legacy.raw_json, true)
+    let noop_cur = std.json.Cursor.new(std.bytes.of_str(noop_merge).view_of())
+    let tw_notif_cur = match (try { noop_cur.field("platforms")?.field("twitch")?.field("notifications")? }) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert (tw_notif_cur.opt_field("gift_redemption") catch { _ => .None }).is_none()
+    assert (tw_notif_cur.opt_field("gift_sub") catch { _ => .None }).is_some()
+
+    // 3. Existing custom user gift_redemption config is preserved verbatim
+    let custom_raw = """
+{
+  "version": 2,
+  "platforms": {
+    "twitch": {
+      "enabled": true,
+      "notifications": {
+        "gift_redemption": {
+          "enabled": true,
+          "template": "Welcome {user}, gifted by {recipient}!"
+        }
+      }
+    }
+  }
+}
+"""
+    let loaded_custom = match (decode_app_config_lossless(custom_raw)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let .Some(cust_tw) = loaded_custom.config.platforms.get_view("twitch") else { assert false; return }
+    let .Some(cust_gr) = cust_tw.notifications.get_view("gift_redemption") else { assert false; return }
+    assert cust_gr.enabled
+    assert cust_gr.template == "Welcome {user}, gifted by {recipient}!"
+}
+
+test "tiktok inbound mode, debug logging, ws url normalization, and sb bridge proxy round-trip" {
+    let raw = """
+{
+  "version": 2,
+  "platforms": {
+    "tiktok": {
+      "enabled": true,
+      "ever_enabled": true,
+      "account_name": "",
+      "debug_logging": true,
+      "tiktok_inbound_mode": "TikFinity",
+      "tikfinity_ws_url": "ws://127.0.0.1:21213/"
+    }
+  },
+  "bot": {
+    "streamerbot": {
+      "bridge_enabled": true,
+      "bridge_proxy_unmatched": true
+    }
+  }
+}
+"""
+    let loaded = match (decode_app_config_lossless(raw)) {
+        .Ok(v) => v
+        .Err(e) => {
+            assert false
+            return
+        }
+    }
+    let .Some(tt) = loaded.config.platforms.get_view("tiktok") else {
+        assert false
+        return
+    }
+    assert tt.debug_logging
+    assert tt.effective_tiktok_inbound_mode() == GO_TIKTOK_INBOUND_TIKFINITY
+    assert tt.effective_tikfinity_ws_url() == "ws://127.0.0.1:21213/"
+    assert loaded.config.bot.streamerbot.bridge_proxy_unmatched
+
+    let merged = encode_app_config_merged(loaded.config, loaded.raw_json, true)
+    assert merged.contains("\"debug_logging\": true")
+    assert merged.contains("\"tiktok_inbound_mode\": \"TikFinity\"")
+    assert merged.contains("\"tikfinity_ws_url\": \"ws://127.0.0.1:21213/\"")
+    assert merged.contains("\"bridge_proxy_unmatched\": true")
+
+    // Default / invalid normalization
+    let p_def = GoPlatformConfig {}
+    assert !p_def.debug_logging
+    assert p_def.effective_tiktok_inbound_mode() == GO_TIKTOK_INBOUND_DIRECT
+    assert p_def.effective_tikfinity_ws_url() == GO_DEFAULT_TIKFINITY_WS_URL
+
+    let p_bad_scheme = GoPlatformConfig { tikfinity_ws_url: "http://127.0.0.1:21213/" }
+    assert p_bad_scheme.effective_tikfinity_ws_url() == GO_DEFAULT_TIKFINITY_WS_URL
+    let p_bad_host = GoPlatformConfig { tikfinity_ws_url: "ws://:21213/" }
+    assert p_bad_host.effective_tikfinity_ws_url() == GO_DEFAULT_TIKFINITY_WS_URL
+    let p_wss = GoPlatformConfig { tikfinity_ws_url: "  wss://local.test:21214/events  " }
+    assert p_wss.effective_tikfinity_ws_url() == "wss://local.test:21214/events"
+    let p_webcast = GoPlatformConfig { tiktok_inbound_mode: "webcast" }
+    assert p_webcast.effective_tiktok_inbound_mode() == GO_TIKTOK_INBOUND_DIRECT
 }

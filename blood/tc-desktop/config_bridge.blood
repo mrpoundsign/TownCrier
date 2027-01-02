@@ -671,6 +671,9 @@ fn go_platform_to_row(id: str, label: str, gp: tc_config.GoPlatformConfig) -> Pl
         role_gated: rr.role_gated
         paid_only: rr.paid_only
         min_fan_club_level: rr.min_fan_club_level
+        debug_logging: gp.debug_logging
+        tiktok_inbound_mode: gp.effective_tiktok_inbound_mode()
+        tikfinity_ws_url: gp.effective_tikfinity_ws_url()
         tikfinity_outbound_enabled: gp.tikfinity_outbound_enabled
         custom_reward_id: gp.custom_reward_id.clone()
         mod_commands_enabled: gp.mod_commands_enabled
@@ -719,6 +722,9 @@ fn sync_platforms_to_go_map(
         gp.enabled = p.enabled
         gp.ever_enabled = p.ever_enabled || p.enabled
         gp.account_name = p.channel.clone()
+        gp.debug_logging = p.debug_logging
+        gp.tiktok_inbound_mode = p.tiktok_inbound_mode.clone()
+        gp.tikfinity_ws_url = p.tikfinity_ws_url.trim()
         gp.tikfinity_outbound_enabled = p.tikfinity_outbound_enabled
         gp.custom_reward_id = p.custom_reward_id.clone()
         gp.mod_commands_enabled = p.mod_commands_enabled
@@ -1249,6 +1255,7 @@ pub fn apply_loaded_config(mut s: DesktopState, loaded: tc_config.LoadedAppConfi
     s.sb_server_port_text = if (cfg.bot.streamerbot.server_port > 0) { "${cfg.bot.streamerbot.server_port}" } else { "8080" }
     s.sb_bridge_auto_reconnect = cfg.bot.streamerbot.bridge_auto_reconnect
     s.sb_bridge_forward_events = cfg.bot.streamerbot.bridge_forward_events
+    s.sb_bridge_proxy_unmatched = cfg.bot.streamerbot.bridge_proxy_unmatched
     s.sb_bridge_host = if (cfg.bot.streamerbot.bridge_host.trim().is_empty()) { "127.0.0.1" } else { cfg.bot.streamerbot.bridge_host.clone() }
     s.sb_bridge_port_text = if (cfg.bot.streamerbot.bridge_port > 0) { "${cfg.bot.streamerbot.bridge_port}" } else { "8080" }
     s.sb_bridge_endpoint = if (cfg.bot.streamerbot.bridge_endpoint.trim().is_empty()) { "/" } else { cfg.bot.streamerbot.bridge_endpoint.clone() }
@@ -1596,6 +1603,7 @@ pub fn build_config(s: DesktopState) -> tc_config.AppConfig {
     cfg.bot.streamerbot.bridge_enabled = s.sb_ws_out_enabled
     cfg.bot.streamerbot.bridge_auto_reconnect = s.sb_bridge_auto_reconnect
     cfg.bot.streamerbot.bridge_forward_events = s.sb_bridge_forward_events
+    cfg.bot.streamerbot.bridge_proxy_unmatched = s.sb_bridge_proxy_unmatched
     cfg.bot.streamerbot.bridge_host = s.sb_bridge_host.clone()
     let bp = std.num.parse_i64(s.sb_bridge_port_text.trim()) ?? 8080
     if (bp > 0 && bp <= 65535) { cfg.bot.streamerbot.bridge_port = bp }
@@ -2312,6 +2320,52 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
         }
         .SetPlatformAccountName(pi, nm) => {
             if (pi < s.platforms.len()) { s.platforms[pi].channel = nm; mark_dirty(mut s) }
+            true
+        }
+        .TogglePlatformDebugLogging(pi) => {
+            if (pi < s.platforms.len()) {
+                s.platforms[pi].debug_logging = !s.platforms[pi].debug_logging
+                if (s.platforms[pi].id == "tiktok") {
+                    emit_cmd(mut s, .UpdateTikTokDebugLogging(s.platforms[pi].debug_logging))
+                }
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .SetPlatformTikTokInboundMode(pi, mode) => {
+            if (pi < s.platforms.len()) {
+                let norm = tc_platforms.normalize_tiktok_inbound_mode(mode)
+                let changed = s.platforms[pi].tiktok_inbound_mode != norm
+                s.platforms[pi].tiktok_inbound_mode = norm.clone()
+                if (changed && s.platforms[pi].id == "tiktok" && s.platforms[pi].enabled) {
+                    let p = s.platforms[pi]
+                    emit_cmd(mut s, .ConnectTikTok {
+                        ws_url: p.channel.trim()
+                        inbound_mode: norm
+                        tikfinity_ws_url: p.tikfinity_ws_url.clone()
+                        username: p.channel.trim()
+                        debug_logging: p.debug_logging
+                    })
+                }
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .SetPlatformTikFinityWsUrl(pi, url) => {
+            if (pi < s.platforms.len()) {
+                s.platforms[pi].tikfinity_ws_url = url.trim()
+                if (s.platforms[pi].id == "tiktok" && s.platforms[pi].enabled && tc_platforms.normalize_tiktok_inbound_mode(s.platforms[pi].tiktok_inbound_mode) == tc_platforms.TIKTOK_INBOUND_TIKFINITY) {
+                    let p = s.platforms[pi]
+                    emit_cmd(mut s, .ConnectTikTok {
+                        ws_url: p.channel.trim()
+                        inbound_mode: p.tiktok_inbound_mode.clone()
+                        tikfinity_ws_url: p.tikfinity_ws_url.clone()
+                        username: p.channel.trim()
+                        debug_logging: p.debug_logging
+                    })
+                }
+                mark_dirty(mut s)
+            }
             true
         }
         .TogglePlatformTikfinityOutbound(pi) => {

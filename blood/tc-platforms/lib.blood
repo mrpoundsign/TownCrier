@@ -164,6 +164,16 @@ pub fn parse_twitch_badges_to_roles(badges_tag: str) -> Vec<str> {
 }
 
 pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
+    let gift_tracker = CommunityGiftTracker.new()
+    parse_twitch_irc_line_with_tracker(line, "", mut gift_tracker, 0)
+}
+
+pub fn parse_twitch_irc_line_with_tracker(
+    line: str,
+    fallback_channel: str,
+    mut gift_tracker: CommunityGiftTracker,
+    now_ms: i64,
+) -> Option<tc_chat.Event> {
     let rest = line.trim()
     let tags: Map<str, str> = Map.new()
     if (rest.starts_with("@")) {
@@ -221,24 +231,19 @@ pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
         let after_un = rest[un_idx + 11..rest.len()].clone()
         let msg_sep_opt: Option<u64> = try { .Some(after_un.find(" :")?) } catch { NotFound { .. } => .None }
         let user_msg = if (msg_sep_opt is .Some(ms)) { after_un[ms + 2..after_un.len()].clone() } else { "" }
+        let chan_part = if (msg_sep_opt is .Some(ms)) { after_un[0..ms].trim() } else { after_un.trim() }
+        let ch = normalize_twitch_channel(chan_part)
+        if (ch.is_empty()) {
+            ch = normalize_twitch_channel(fallback_channel)
+        }
         let sys_msg = tags.lookup("system-msg") ?? ""
         let cleaned_sys = std.text.replace(sys_msg, "\\s", " ")
         let msg_id = std.text.ascii_lower_str(tags.lookup("msg-id") ?? "")
-        let kind: tc_chat.EventKind = if (msg_id == "sub") {
-            .Sub
-        } else if (msg_id == "resub") {
-            .Resub
-        } else if (msg_id == "subgift" || msg_id == "submysterygift") {
-            .GiftSub
-        } else if (msg_id == "raid") {
-            .Raid
-        } else if (msg_id == "announcement") {
-            .Announcement
-        } else {
-            .Message
+        let login = std.text.ascii_lower_str((tags.lookup("login") ?? user_name.clone()).trim())
+        let display = (tags.lookup("display-name") ?? "").trim()
+        if (display.is_empty()) {
+            display = if (!login.is_empty()) { login.clone() } else { user_name.clone() }
         }
-        let login = tags.lookup("login") ?? user_name.clone()
-        let display = tags.lookup("display-name") ?? login.clone()
         let id = tags.lookup("id") ?? ""
         let months = std.num.parse_i64(tags.lookup("msg-param-cumulative-months") ?? "") ?? 0
         let count_s = tags.lookup("msg-param-viewerCount") ?? (tags.lookup("msg-param-mass-gift-count") ?? "")
@@ -247,19 +252,83 @@ pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
         let txt = if (!user_msg.trim().is_empty()) { user_msg.trim() } else { cleaned_sys }
         let emote_spans = parse_twitch_irc_emotes(tags.lookup("emotes") ?? "", txt)
         let ucol = tags.lookup("color") ?? ""
+        let is_bot_signal = false
+        let kind: tc_chat.EventKind = if (msg_id == "sub") {
+            .Sub
+        } else if (msg_id == "resub") {
+            .Resub
+        } else if (msg_id == "submysterygift") {
+            let mass_count = std.num.parse_i64(tags.lookup("msg-param-mass-gift-count") ?? "") ?? 0
+            count = if (mass_count > 0) { mass_count } else { 1 }
+            let origin_id = (tags.lookup("msg-param-origin-id") ?? "").trim()
+            let gifter_key = gift_tracker_key(uid, login, login == "ananonymousgifter")
+            gift_tracker.record(ch, origin_id, gifter_key, count, now_ms)
+            txt = if (count == 1) {
+                "gifted 1 community subscription!"
+            } else {
+                "gifted ${count} community subscriptions!"
+            }
+            emote_spans = []
+            .GiftSub
+        } else if (msg_id == "subgift" || msg_id == "anonsubgift") {
+            count = 1
+            let recip_id = (tags.lookup("msg-param-recipient-id") ?? "").trim()
+            let recip_login = std.text.ascii_lower_str((tags.lookup("msg-param-recipient-user-name") ?? "").trim())
+            let recip_display = (tags.lookup("msg-param-recipient-display-name") ?? "").trim()
+            if (recip_display.is_empty()) { recip_display = recip_login.clone() }
+            if (recip_login.is_empty()) { recip_login = std.text.ascii_lower_str(recip_display.clone()) }
+            let origin_id = (tags.lookup("msg-param-origin-id") ?? "").trim()
+            let is_anon = msg_id == "anonsubgift"
+            let gifter_key = gift_tracker_key(uid, login, is_anon)
+            if (gift_tracker.consume(ch, origin_id, gifter_key, now_ms)) {
+                let gifter_display = display.clone()
+                if (is_anon && (gifter_display.is_empty() || std.text.ascii_lower_str(gifter_display) == "ananonymousgifter")) {
+                    gifter_display = "Anonymous"
+                }
+                recipient = gifter_display.clone()
+                if (!recip_login.is_empty()) {
+                    uid = recip_id
+                    login = recip_login
+                    display = recip_display
+                    ucol = ""
+                    roles = []
+                    is_bot_signal = false
+                }
+                txt = if (!gifter_display.is_empty()) {
+                    "Received a gift subscription from ${gifter_display}"
+                } else {
+                    "Received a gift subscription"
+                }
+                emote_spans = []
+                .GiftRedemption
+            } else {
+                recipient = recip_display.clone()
+                if (!recipient.is_empty()) {
+                    txt = "gifted a subscription to ${recipient}"
+                }
+                .GiftSub
+            }
+        } else if (msg_id == "raid") {
+            .Raid
+        } else if (msg_id == "announcement") {
+            .Announcement
+        } else {
+            .Message
+        }
         return .Some(tc_chat.Event {
             id: id
             platform: "twitch"
             kind: kind
             user_id: uid
             user_name: login
-            display_name: if (display.is_empty()) { user_name.clone() } else { display }
+            display_name: display
             roles: roles
             text: txt
             emote_spans: emote_spans
             months: months
             count: count
             recipient: recipient
+            is_bot_signal: is_bot_signal
             user_color: ucol
         })
     }
@@ -448,6 +517,41 @@ test "twitch irc v3 parser decodes tags, bits, usernotice, and ctcp action" {
     let raid_line = "@display-name=Raider;login=raider;msg-id=raid;msg-param-viewerCount=77 :tmi.twitch.tv USERNOTICE #channel :"
     let .Some(rev) = parse_twitch_irc_line(raid_line) else { assert false; return }
     assert rev.kind == .Raid && rev.count == 77
+}
+
+test "twitch irc consolidates submysterygift recipients via origin id and gifter fallback" {
+    let tr = CommunityGiftTracker.new()
+
+    // 1. submysterygift summary of 2
+    let myst = "@id=m1;user-id=10;login=gifter;display-name=Gifter;msg-id=submysterygift;msg-param-mass-gift-count=2;msg-param-origin-id=orig-irc-1 :tmi.twitch.tv USERNOTICE #MyChan :"
+    let .Some(em) = parse_twitch_irc_line_with_tracker(myst, "mychan", mut tr, 1000) else { assert false; return }
+    assert em.kind == .GiftSub && em.count == 2 && em.text == "gifted 2 community subscriptions!"
+
+    // 2. subgift matching origin-id -> GiftRedemption
+    let sg1 = "@id=m2;user-id=10;login=gifter;display-name=Gifter;color=#FF0000;badges=subscriber/12;msg-id=subgift;msg-param-origin-id=orig-irc-1;msg-param-recipient-id=20;msg-param-recipient-user-name=Lucky1;msg-param-recipient-display-name=Lucky1 :tmi.twitch.tv USERNOTICE #mychan :"
+    let .Some(e1) = parse_twitch_irc_line_with_tracker(sg1, "mychan", mut tr, 1200) else { assert false; return }
+    assert e1.kind == .GiftRedemption
+    assert e1.user_id == "20" && e1.user_name == "lucky1" && e1.display_name == "Lucky1"
+    assert e1.recipient == "Gifter" && e1.roles.len() == 0 && e1.user_color == ""
+    assert e1.text == "Received a gift subscription from Gifter"
+
+    // 3. subgift without origin-id falls back to gifter burst -> GiftRedemption
+    let sg2 = "@id=m3;user-id=10;login=gifter;display-name=Gifter;msg-id=subgift;msg-param-recipient-id=21;msg-param-recipient-user-name=lucky2;msg-param-recipient-display-name=Lucky2 :tmi.twitch.tv USERNOTICE #mychan :"
+    let .Some(e2) = parse_twitch_irc_line_with_tracker(sg2, "mychan", mut tr, 1400) else { assert false; return }
+    assert e2.kind == .GiftRedemption && e2.user_name == "lucky2" && e2.recipient == "Gifter"
+
+    // 4. Standalone single subgift after burst consumed stays GiftSub
+    let solo = "@id=m4;user-id=10;login=gifter;display-name=Gifter;msg-id=subgift;msg-param-recipient-id=22;msg-param-recipient-user-name=solo;msg-param-recipient-display-name=Solo :tmi.twitch.tv USERNOTICE #mychan :"
+    let .Some(es) = parse_twitch_irc_line_with_tracker(solo, "mychan", mut tr, 1600) else { assert false; return }
+    assert es.kind == .GiftSub && es.count == 1 && es.display_name == "Gifter" && es.recipient == "Solo"
+
+    // 5. Anonymous submysterygift + anonsubgift maps gifter display to "Anonymous"
+    let amyst = "@id=m5;login=ananonymousgifter;display-name=AnAnonymousGifter;msg-id=submysterygift;msg-param-mass-gift-count=1;msg-param-origin-id=anon-1 :tmi.twitch.tv USERNOTICE #mychan :"
+    let .Some(_) = parse_twitch_irc_line_with_tracker(amyst, "mychan", mut tr, 2000) else { assert false; return }
+    let asg = "@id=m6;login=ananonymousgifter;display-name=AnAnonymousGifter;msg-id=anonsubgift;msg-param-origin-id=anon-1;msg-param-recipient-id=30;msg-param-recipient-user-name=anonrec;msg-param-recipient-display-name=AnonRec :tmi.twitch.tv USERNOTICE #mychan :"
+    let .Some(ea) = parse_twitch_irc_line_with_tracker(asg, "mychan", mut tr, 2100) else { assert false; return }
+    assert ea.kind == .GiftRedemption && ea.user_name == "anonrec" && ea.recipient == "Anonymous"
+    assert ea.text == "Received a gift subscription from Anonymous"
 }
 
 test "kick emote parser extracts emote spans" {

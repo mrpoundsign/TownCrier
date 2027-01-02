@@ -77,7 +77,8 @@ pub enum RuntimeCmd {
     DisconnectYouTube
     ConnectKick { channel: str }
     DisconnectKick
-    ConnectTikTok { ws_url: str }
+    ConnectTikTok { ws_url: str, inbound_mode: str = "direct", tikfinity_ws_url: str = "ws://127.0.0.1:21213/", username: str = "", debug_logging: bool = false }
+    UpdateTikTokDebugLogging(bool)
     DisconnectTikTok
     ConnectObs { host: str, port: u16, password: str }
     DisconnectObs
@@ -250,6 +251,7 @@ pub enum BackendEvent {
     CuratedPluginUninstalled { ok: bool, uuid: str, detail: str }
     SbImported { actions: Vec<ActionItem>, report: str }
     SbPreviewReady { report: str, actions: Vec<ActionItem>, csharp_scripts: Vec<tc_compat_streamerbot.ImportedCSharpScript> }
+    SbBridgeStatus { connected: bool, status_text: str }
     CSharpSidecarResult { ok: bool, detail: str, output: str }
     ServerStatus { ok: bool, port: u16, url: str }
     LanIpsLoaded(Vec<str>)

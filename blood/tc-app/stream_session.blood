@@ -17,6 +17,10 @@ pub enum StreamSessionTransition {
     Ended { session_id: i64, ended_at_ms: i64 }
 }
 
+pub fn StreamSessionTransition.should_reset_tiktok_shares(t: StreamSessionTransition) -> bool {
+    t is .Started { .. }
+}
+
 @derive(Eq, Show)
 pub struct StreamSessionManager {
     pub live_platforms: Map<str, str> = Map.new()

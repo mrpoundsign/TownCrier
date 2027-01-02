@@ -993,12 +993,21 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     tc_kit.toggle(mut v, "sbw_dbg", "Enable Streamer.bot Debug Logging", s.sb_debug_logging, .ToggleSbDebugLogging)
                 }
                 tc_kit.card(mut v, "sb_br_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                    tc_kit.card_header(mut v, "sbb_h", "Outbound Streamer.bot Bridge", "Connect to an external Streamer.bot instance for 'Streamer.bot Remote Action' sub-actions") { mut _v => () }
+                    tc_kit.card_header(mut v, "sbb_h", "Outbound Streamer.bot Bridge", "Connect to an external Streamer.bot instance for 'Streamer.bot Remote Action' sub-actions") { mut v =>
+                        tc_kit.badge(
+                            mut v, "sbb_st", s.sb_bridge_status,
+                            if (s.sb_bridge_connected) { tc_kit.green_bg() } else { tc_kit.inset() },
+                            if (s.sb_bridge_connected) { tc_kit.green_bright() } else { tc_kit.muted() },
+                            .Some(if (s.sb_bridge_connected) { tc_kit.green_border() } else { tc_kit.border() }),
+                            true,
+                        )
+                    }
                     v.row("sbb_t", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                         tc_kit.toggle(mut v, "oe", "Enable Outbound Bridge", s.sb_ws_out_enabled, .ToggleSbWsOutEnabled)
                         tc_kit.toggle(mut v, "oar", "Auto-Reconnect", s.sb_bridge_auto_reconnect, .ToggleSbBridgeAutoReconnect)
                         tc_kit.toggle(mut v, "ofw", "Forward remote SB events into triggers", s.sb_bridge_forward_events, .ToggleSbBridgeForwardEvents)
                     }
+                    tc_kit.toggle(mut v, "opx", "Proxy unmatched SB WS requests & Custom events to Streamer.bot (lets TikFinity share TC + SB)", s.sb_bridge_proxy_unmatched, .ToggleSbBridgeProxyUnmatched)
                     v.row("sbb_hp", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                         v.text("hl", "Host:", muted_st)
                         tc_kit.text_input(mut v, "bh", "127.0.0.1", s.sb_bridge_host, .Fixed { pt: 150.0 }) { move t => .SetSbBridgeHost(t) }

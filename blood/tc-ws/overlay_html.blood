@@ -238,6 +238,204 @@ setInterval(()=>{
 """
 }
 
+fn reconnect_controller_js() -> str {
+    """
+window.TownCrierOverlay = window.TownCrierOverlay || {};
+window.TownCrierOverlay.createReconnectController = function createReconnectController(opts) {
+  const cfg = opts || {};
+  const connectFn = typeof cfg.connect === 'function' ? cfg.connect : function() {};
+  const onReauth = typeof cfg.onReauth === 'function' ? cfg.onReauth : null;
+  const onGiveUp = typeof cfg.onGiveUp === 'function' ? cfg.onGiveUp : null;
+  const baseDelayMs = Math.max(100, Number(cfg.baseDelayMs || 2000));
+  const maxDelayMs = Math.max(baseDelayMs, Number(cfg.maxDelayMs || 30000));
+  const maxAuthFailures = Math.max(1, Number(cfg.maxAuthFailures || 5));
+  const jitterRatio = cfg.jitterRatio === undefined ? 0.15 : Math.max(0, Number(cfg.jitterRatio) || 0);
+  const fetchFn = typeof cfg.fetchFn === 'function'
+    ? cfg.fetchFn
+    : (typeof window !== 'undefined' && typeof window.fetch === 'function' ? window.fetch.bind(window) : null);
+
+  let timer = null;
+  let inFlight = false;
+  let disposed = false;
+  let stopped = false;
+  let netAttempt = 0;
+  let authFailures = 0;
+  let reauthPendingConfirm = false;
+
+  function resolveProbeUrl() {
+    if (typeof cfg.probeUrl === 'function') return String(cfg.probeUrl() || '');
+    return String(cfg.probeUrl || '');
+  }
+
+  function resolveReauthUrl() {
+    if (typeof cfg.reauthUrl === 'function') return String(cfg.reauthUrl() || '');
+    if (cfg.reauthUrl) return String(cfg.reauthUrl);
+    if (typeof window !== 'undefined' && window.location && window.location.href) {
+      return String(window.location.href);
+    }
+    return '';
+  }
+
+  function clearTimer() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  function computeDelayMs() {
+    const attempt = Math.max(netAttempt, authFailures);
+    const raw = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt));
+    if (jitterRatio <= 0) return Math.round(raw);
+    const offset = (Math.random() * 2 - 1) * jitterRatio;
+    return Math.max(100, Math.round(raw * (1 + offset)));
+  }
+
+  function giveUp(reason) {
+    stopped = true;
+    inFlight = false;
+    clearTimer();
+    if (onGiveUp) {
+      try { onGiveUp(reason); } catch (_) {}
+    }
+  }
+
+  function attemptProbe() {
+    timer = null;
+    if (disposed || stopped || inFlight) return;
+    const probeUrl = resolveProbeUrl();
+    if (!fetchFn || !probeUrl) {
+      connectFn();
+      return;
+    }
+    inFlight = true;
+    fetchFn(probeUrl, { cache: 'no-store', credentials: 'include' })
+      .then(function(res) {
+        if (disposed || stopped) {
+          inFlight = false;
+          return;
+        }
+        if (res && res.ok) {
+          inFlight = false;
+          reauthPendingConfirm = false;
+          netAttempt = 0;
+          authFailures = 0;
+          connectFn();
+          return;
+        }
+        const status = res ? Number(res.status || 0) : 0;
+        if (status === 401 || status === 403) {
+          if (reauthPendingConfirm) {
+            reauthPendingConfirm = false;
+            authFailures += 1;
+            if (authFailures >= maxAuthFailures) {
+              giveUp('auth');
+              return;
+            }
+          }
+          const reauthUrl = resolveReauthUrl();
+          if (!reauthUrl) {
+            inFlight = false;
+            authFailures += 1;
+            if (authFailures >= maxAuthFailures) {
+              giveUp('auth');
+              return;
+            }
+            schedule();
+            return;
+          }
+          return fetchFn(reauthUrl, { cache: 'no-store', credentials: 'include' })
+            .then(function(reRes) {
+              if (disposed || stopped) {
+                inFlight = false;
+                return;
+              }
+              const reStatus = reRes ? Number(reRes.status || 0) : 0;
+              if (reRes && reRes.ok) {
+                inFlight = false;
+                reauthPendingConfirm = true;
+                netAttempt = 0;
+                if (onReauth) {
+                  try { onReauth(); } catch (_) {}
+                }
+                connectFn();
+                return;
+              }
+              if (reStatus === 401 || reStatus === 403) {
+                inFlight = false;
+                authFailures += 1;
+                if (authFailures >= maxAuthFailures) {
+                  giveUp('auth');
+                  return;
+                }
+                schedule();
+                return;
+              }
+              inFlight = false;
+              netAttempt += 1;
+              schedule();
+            })
+            .catch(function() {
+              inFlight = false;
+              if (disposed || stopped) return;
+              netAttempt += 1;
+              schedule();
+            });
+        }
+        inFlight = false;
+        netAttempt += 1;
+        schedule();
+      })
+      .catch(function() {
+        inFlight = false;
+        if (disposed || stopped) return;
+        netAttempt += 1;
+        schedule();
+      });
+  }
+
+  function schedule() {
+    if (disposed || stopped || timer || inFlight) return;
+    timer = setTimeout(attemptProbe, computeDelayMs());
+  }
+
+  function markConnected() {
+    clearTimer();
+    inFlight = false;
+    reauthPendingConfirm = false;
+    netAttempt = 0;
+    authFailures = 0;
+    stopped = false;
+  }
+
+  function wake() {
+    if (disposed) return;
+    clearTimer();
+    inFlight = false;
+    reauthPendingConfirm = false;
+    netAttempt = 0;
+    authFailures = 0;
+    stopped = false;
+    connectFn();
+  }
+
+  function stop() {
+    disposed = true;
+    stopped = true;
+    inFlight = false;
+    clearTimer();
+  }
+
+  return {
+    schedule: schedule,
+    markConnected: markConnected,
+    wake: wake,
+    stop: stop
+  };
+};
+"""
+}
+
 pub fn render_styled_chat_overlay_html(
     style: ChatTTSOverlayStyle,
     behavior: ChatOverlayBehavior,
@@ -263,10 +461,45 @@ ${style_css}
 <div class="${sum_cls}" id="chatShell"><div class="summary-bar" id="sumBar"></div><div class="feed" id="feed" role="log" aria-live="polite"></div><div class="like-ticker" id="likeTicker" aria-live="polite"></div></div>
 <script>
 ${plat_badge_svg_js()}
+${reconnect_controller_js()}
 ${chat_render_dom_js()}
-async function poll(){try{const r=await fetch('/api/overlay/chat',{cache:'no-store'});if(r.ok)applyChatSnapshot(await r.json());}catch(e){if(IS_PREVIEW)applyChatSnapshot({});}}
-try{const es=new EventSource('/api/overlay/stream');es.addEventListener('state',e=>{try{applyChatSnapshot(JSON.parse(e.data));}catch(_){}});es.addEventListener('reload',()=>window.location.reload());es.onerror=()=>poll();}catch(e){}
-poll();setInterval(poll,3000);
+let chatES=null,chatDisconnected=false,pageUnloading=false;
+const chatReconnector=window.TownCrierOverlay.createReconnectController({
+  connect:connectStream,
+  probeUrl:function(){return '/api/overlay/chat?_ts='+Date.now();}
+});
+async function poll(){
+  try{
+    const r=await fetch('/api/overlay/chat?_ts='+Date.now(),{cache:'no-store',credentials:'include'});
+    if(r.ok){chatReconnector.markConnected();applyChatSnapshot(await r.json());}
+    else if(r.status===401||r.status===403){chatReconnector.schedule();}
+  }catch(e){if(IS_PREVIEW)applyChatSnapshot({});}
+}
+function closeStream(){
+  pageUnloading=true;
+  chatReconnector.stop();
+  if(chatES){try{chatES.close();}catch(_){}chatES=null;}
+}
+function connectStream(){
+  if(pageUnloading)return;
+  if(chatES){try{chatES.close();}catch(_){}chatES=null;}
+  try{
+    const es=new EventSource('/api/overlay/stream');
+    chatES=es;
+    es.onopen=function(){chatReconnector.markConnected();if(chatDisconnected){chatDisconnected=false;poll();}};
+    es.addEventListener('state',e=>{try{applyChatSnapshot(JSON.parse(e.data));}catch(_){}});
+    es.addEventListener('reload',()=>window.location.reload());
+    es.onerror=function(){
+      chatDisconnected=true;
+      if(chatES===es){chatES=null;}
+      try{es.close();}catch(_){}
+      if(!pageUnloading){chatReconnector.schedule();}
+    };
+  }catch(e){if(!pageUnloading){chatReconnector.schedule();}}
+}
+window.addEventListener('beforeunload',closeStream);
+window.addEventListener('pagehide',closeStream);
+poll();connectStream();
 </script>
 </body>
 </html>
@@ -292,6 +525,7 @@ ${style_css}
 <body>
 <div id="pill" class="card"><div class="hdr"><span class="badge" id="bd">TTS</span><span class="speaker" id="who"></span><span class="voice-pill" id="vp"></span></div><div class="caption" id="txt"></div></div>
 <script>
+${reconnect_controller_js()}
 const _PREVIEW_PARAM=(new URLSearchParams(window.location.search).get('preview')||'').toLowerCase();
 const IS_PREVIEW=_PREVIEW_PARAM==='1'||_PREVIEW_PARAM==='true';
 function applyTts(d){
@@ -300,9 +534,43 @@ function applyTts(d){
   if(d&&d.active&&d.text){document.getElementById('who').textContent=d.user||'TTS';const vp=document.getElementById('vp');vp.textContent=d.voice||'';vp.style.display=d.voice?'':'none';document.getElementById('txt').textContent=d.text;p.style.display='block';}
   else{p.style.display='none';}
 }
-async function poll(){try{const r=await fetch('/api/overlay/tts',{cache:'no-store'});if(r.ok)applyTts(await r.json());}catch(e){applyTts(null);}}
-try{const es=new EventSource('/api/overlay/stream');es.addEventListener('state',e=>{try{const p=JSON.parse(e.data);applyTts(p.tts);}catch(_){}});es.addEventListener('reload',()=>window.location.reload());es.onerror=()=>poll();}catch(e){}
-poll();setInterval(poll,2500);
+let ttsES=null,ttsDisconnected=false,pageUnloading=false;
+const ttsReconnector=window.TownCrierOverlay.createReconnectController({
+  connect:connectStream,
+  probeUrl:function(){return '/api/overlay/tts?_ts='+Date.now();}
+});
+async function poll(){
+  try{
+    const r=await fetch('/api/overlay/tts?_ts='+Date.now(),{cache:'no-store',credentials:'include'});
+    if(r.ok){ttsReconnector.markConnected();applyTts(await r.json());}
+    else if(r.status===401||r.status===403){ttsReconnector.schedule();}
+  }catch(e){applyTts(null);}
+}
+function closeStream(){
+  pageUnloading=true;
+  ttsReconnector.stop();
+  if(ttsES){try{ttsES.close();}catch(_){}ttsES=null;}
+}
+function connectStream(){
+  if(pageUnloading)return;
+  if(ttsES){try{ttsES.close();}catch(_){}ttsES=null;}
+  try{
+    const es=new EventSource('/api/overlay/stream');
+    ttsES=es;
+    es.onopen=function(){ttsReconnector.markConnected();if(ttsDisconnected){ttsDisconnected=false;poll();}};
+    es.addEventListener('state',e=>{try{const p=JSON.parse(e.data);applyTts(p.tts);}catch(_){}});
+    es.addEventListener('reload',()=>window.location.reload());
+    es.onerror=function(){
+      ttsDisconnected=true;
+      if(ttsES===es){ttsES=null;}
+      try{es.close();}catch(_){}
+      if(!pageUnloading){ttsReconnector.schedule();}
+    };
+  }catch(e){if(!pageUnloading){ttsReconnector.schedule();}}
+}
+window.addEventListener('beforeunload',closeStream);
+window.addEventListener('pagehide',closeStream);
+poll();connectStream();
 </script>
 </body>
 </html>
@@ -333,6 +601,7 @@ ${style_css}
 <body>
 <div id="sub" class="card"><div class="mic-pill">LIVE MIC</div><div class="lang-row"><span class="lang-badge">EN</span><span class="lang-text" id="stxt"></span></div><div class="lang-row" id="esRow" style="display:none;"><span class="lang-badge">ES</span><span class="lang-text partial ${partial_mode}" id="esTxt"></span></div></div>
 <script>
+${reconnect_controller_js()}
 const _PREVIEW_PARAM=(new URLSearchParams(window.location.search).get('preview')||'').toLowerCase();
 const IS_PREVIEW=_PREVIEW_PARAM==='1'||_PREVIEW_PARAM==='true';
 const PARTIAL_MODE='${partial_mode}';
@@ -346,9 +615,43 @@ function applySub(d){
   const el=document.getElementById('sub');
   if(d&&d.visible&&d.text){document.getElementById('stxt').textContent=d.text;el.style.display='flex';}else{el.style.display='none';}
 }
-async function poll(){try{const r=await fetch('/api/overlay/subtitle',{cache:'no-store'});if(r.ok)applySub(await r.json());}catch(e){applySub(null);}}
-try{const es=new EventSource('/api/overlay/subtitles/stream');es.addEventListener('subtitle',e=>{try{applySub(JSON.parse(e.data));}catch(_){}});es.addEventListener('reload',()=>window.location.reload());es.onerror=()=>poll();}catch(e){}
-poll();setInterval(poll,2000);
+let subES=null,subDisconnected=false,pageUnloading=false;
+const subReconnector=window.TownCrierOverlay.createReconnectController({
+  connect:connectStream,
+  probeUrl:function(){return '/api/overlay/subtitle?_ts='+Date.now();}
+});
+async function poll(){
+  try{
+    const r=await fetch('/api/overlay/subtitle?_ts='+Date.now(),{cache:'no-store',credentials:'include'});
+    if(r.ok){subReconnector.markConnected();applySub(await r.json());}
+    else if(r.status===401||r.status===403){subReconnector.schedule();}
+  }catch(e){applySub(null);}
+}
+function closeStream(){
+  pageUnloading=true;
+  subReconnector.stop();
+  if(subES){try{subES.close();}catch(_){}subES=null;}
+}
+function connectStream(){
+  if(pageUnloading)return;
+  if(subES){try{subES.close();}catch(_){}subES=null;}
+  try{
+    const es=new EventSource('/api/overlay/subtitles/stream');
+    subES=es;
+    es.onopen=function(){subReconnector.markConnected();if(subDisconnected){subDisconnected=false;poll();}};
+    es.addEventListener('subtitle',e=>{try{applySub(JSON.parse(e.data));}catch(_){}});
+    es.addEventListener('reload',()=>window.location.reload());
+    es.onerror=function(){
+      subDisconnected=true;
+      if(subES===es){subES=null;}
+      try{es.close();}catch(_){}
+      if(!pageUnloading){subReconnector.schedule();}
+    };
+  }catch(e){if(!pageUnloading){subReconnector.schedule();}}
+}
+window.addEventListener('beforeunload',closeStream);
+window.addEventListener('pagehide',closeStream);
+poll();connectStream();
 </script>
 </body>
 </html>
@@ -434,6 +737,7 @@ ${pf_html}
 </div>
 <script>
 ${plat_badge_svg_js()}
+${reconnect_controller_js()}
 ${chat_render_dom_js()}
 const PARTIAL_MODE='${partial_mode}';
 function fitCanvas(){const c=document.getElementById('tcCanvas');if(!c)return;const s=Math.min(window.innerWidth/${cw},window.innerHeight/${ch});c.style.transform='scale('+s+')';}
@@ -454,19 +758,52 @@ function applySub(d){
   const s=document.getElementById('sub');
   if(d&&d.visible&&d.text){document.getElementById('stxt').textContent=d.text;s.style.display='flex';}else{s.style.display='none';}
 }
+function postToPluginFrames(msg){document.querySelectorAll('iframe.plugin-widget-frame').forEach(fr=>{try{if(fr.contentWindow){const orig=fr.hasAttribute('sandbox')?'*':window.location.origin;fr.contentWindow.postMessage(msg,orig);}}catch(_){}});}
+function notifyPluginIframesReauth(){postToPluginFrames({type:'tc:overlay:reauth'});}
+let unifiedES=null,streamDisconnected=false,pageUnloading=false;
+const unifiedReconnector=window.TownCrierOverlay.createReconnectController({
+  connect:connectStream,
+  probeUrl:function(){return '/api/overlay/style?_ts='+Date.now();},
+  onReauth:notifyPluginIframesReauth
+});
 async function pollAll(){
   try{
-    const [c,t,s]=await Promise.all([fetch('/api/overlay/chat',{cache:'no-store'}),fetch('/api/overlay/tts',{cache:'no-store'}),fetch('/api/overlay/subtitle',{cache:'no-store'})]);
+    const opts={cache:'no-store',credentials:'include'};
+    const ts=Date.now();
+    const [c,t,s]=await Promise.all([fetch('/api/overlay/chat?_ts='+ts,opts),fetch('/api/overlay/tts?_ts='+ts,opts),fetch('/api/overlay/subtitle?_ts='+ts,opts)]);
+    if(c.status===401||c.status===403||t.status===401||t.status===403||s.status===401||s.status===403){unifiedReconnector.schedule();return;}
+    if(c.ok||t.ok||s.ok){unifiedReconnector.markConnected();}
     if(c.ok)applyChatSnapshot(await c.json());
     if(t.ok)applyTts(await t.json());
     if(s.ok)applySub(await s.json());
   }catch(e){if(IS_PREVIEW){applyChatSnapshot({});applyTts(null);applySub(null);}}
 }
-try{const es=new EventSource('/api/overlay/stream');es.addEventListener('state',e=>{try{const d=JSON.parse(e.data);applyChatSnapshot(d);applyTts(d.tts);applySub(d.subtitle);}catch(_){}});es.addEventListener('reload',()=>window.location.reload());}catch(e){}
-function postToPluginFrames(msg){document.querySelectorAll('iframe.plugin-widget-frame').forEach(fr=>{try{if(fr.contentWindow){const orig=fr.hasAttribute('sandbox')?'*':window.location.origin;fr.contentWindow.postMessage(msg,orig);}}catch(_){}});}
-window.addEventListener('beforeunload',()=>postToPluginFrames({type:'tc:overlay:close'}));
-window.addEventListener('pagehide',()=>postToPluginFrames({type:'tc:overlay:close'}));
-pollAll();setInterval(pollAll,3000);
+function closeAllStreams(){
+  pageUnloading=true;
+  unifiedReconnector.stop();
+  if(unifiedES){try{unifiedES.close();}catch(_){}unifiedES=null;}
+  postToPluginFrames({type:'tc:overlay:close'});
+}
+function connectStream(){
+  if(pageUnloading)return;
+  if(unifiedES){try{unifiedES.close();}catch(_){}unifiedES=null;}
+  try{
+    const es=new EventSource('/api/overlay/stream');
+    unifiedES=es;
+    es.onopen=function(){unifiedReconnector.markConnected();if(streamDisconnected){streamDisconnected=false;pollAll();}};
+    es.addEventListener('state',e=>{try{const d=JSON.parse(e.data);applyChatSnapshot(d);applyTts(d.tts);applySub(d.subtitle);}catch(_){}});
+    es.addEventListener('reload',()=>window.location.reload());
+    es.onerror=function(){
+      streamDisconnected=true;
+      if(unifiedES===es){unifiedES=null;}
+      try{es.close();}catch(_){}
+      if(!pageUnloading){unifiedReconnector.schedule();}
+    };
+  }catch(e){if(!pageUnloading){unifiedReconnector.schedule();}}
+}
+window.addEventListener('beforeunload',closeAllStreams);
+window.addEventListener('pagehide',closeAllStreams);
+pollAll();connectStream();
 </script>
 </body>
 </html>
@@ -636,4 +973,35 @@ test "styled overlays and unified canvas render layout, likes ticker, preview, p
     assert prev.contains("decodedUUID.includes('\\\\')")
     assert prev.contains("dec.includes('\\\\')")
     assert !prev.contains("includes('\\')")
+}
+
+test "overlay HTML includes backoff-gated reconnect controller and reauth hooks" {
+    let st = LiveServerState {}
+    let chat_html = render_styled_chat_overlay_html(ChatTTSOverlayStyle {}, ChatOverlayBehavior {}, 0.05, 0.12, 0.38, "")
+    let tts_html = render_styled_tts_overlay_html(ChatTTSOverlayStyle {}, "")
+    let sub_html = render_styled_subtitles_overlay_html(SubtitlesOverlayStyle {}, ChatTTSOverlayStyle {}, "")
+    let uni_html = render_unified_canvas_html(st)
+    for page in [chat_html.clone(), tts_html.clone(), sub_html.clone(), uni_html.clone()] {
+        assert page.contains("TownCrierOverlay.createReconnectController")
+        assert page.contains("baseDelayMs || 2000")
+        assert page.contains("maxDelayMs || 30000")
+        assert page.contains("maxAuthFailures || 5")
+        assert page.contains("credentials: 'include'")
+        assert page.contains("status === 401 || status === 403")
+        assert page.contains("reauthPendingConfirm")
+        assert page.contains("giveUp('auth')")
+        assert page.contains("beforeunload")
+        assert page.contains("pagehide")
+    }
+    assert chat_html.contains("chatReconnector.schedule()")
+    assert chat_html.contains("chatReconnector.markConnected()")
+    assert chat_html.contains("chatReconnector.stop()")
+    assert chat_html.contains("/api/overlay/chat?_ts=")
+    assert tts_html.contains("ttsReconnector.schedule()")
+    assert tts_html.contains("/api/overlay/tts?_ts=")
+    assert sub_html.contains("subReconnector.schedule()")
+    assert sub_html.contains("/api/overlay/subtitle?_ts=")
+    assert uni_html.contains("unifiedReconnector.schedule()")
+    assert uni_html.contains("onReauth:notifyPluginIframesReauth")
+    assert uni_html.contains("type:'tc:overlay:reauth'")
 }

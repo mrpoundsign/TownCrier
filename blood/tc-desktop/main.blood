@@ -188,6 +188,7 @@ fn sync_server_state(
         st.api_token = s.api_bearer_token.clone()
         st.control_api_enabled = s.control_api_enabled
         st.sb_ws_password = s.sb_ws_password.clone()
+        st.sb_proxy_enabled = s.sb_ws_out_enabled && s.sb_bridge_proxy_unmatched
         st.overlay_token = s.overlay_token.clone()
         st.overlay_mode = s.overlay_mode.clone()
         st.tts_overlay_enabled = s.tts_overlay_enabled
@@ -1743,6 +1744,23 @@ pub fn main() -> u8 {
         let srv_cmd_tx = srv_cmd_ch.sink()
         let obs_cmd_ch = std.sync.Channel.new<tc_obs.ObsCommand>(32)
         let obs_cmd_tx = obs_cmd_ch.sink()
+        let sb_cmd_ch = std.sync.Channel.new<tc_compat_streamerbot.SbBridgeCommand>(32)
+        let sb_cmd_tx = sb_cmd_ch.sink()
+        let sb_bridge_cfg_shared = std.sync.Shared.new_mutex((
+            s.sb_ws_out_enabled,
+            tc_compat_streamerbot.SbBridgeConfig {
+                host: s.sb_bridge_host.clone()
+                port: (std.num.parse_u64(s.sb_bridge_port_text.trim()) ?? 8080u64).to_u16()
+                endpoint: s.sb_bridge_endpoint.clone()
+                password: s.sb_bridge_password.clone()
+                auto_reconnect: s.sb_bridge_auto_reconnect
+                forward_events: s.sb_bridge_forward_events
+                proxy_unmatched: s.sb_bridge_proxy_unmatched
+            },
+            s.sb_dedicated_listener,
+            s.sb_server_host.clone(),
+            (std.num.parse_u64(s.sb_server_port_text.trim()) ?? 8080u64).to_u16(),
+        ))
         let tw_ctrl_ch = std.sync.Channel.new<Option<tc_platforms.TwitchLiveConfig>>(8)
         let tw_ctrl_tx = tw_ctrl_ch.sink()
         let tw_es_ctrl_ch = std.sync.Channel.new<Option<tc_platforms.TwitchEventSubConfig>>(8)
@@ -1873,6 +1891,8 @@ pub fn main() -> u8 {
         let kk_stop = std.sync.Atomic.new(false)
         let tt_stop = std.sync.Atomic.new(false)
         let obs_stop = std.sync.Atomic.new(false)
+        let sb_stop = std.sync.Atomic.new(false)
+        let tt_debug_flag = std.sync.Atomic.new(false)
         let sherpa_ready_flag = std.sync.Atomic.new(false)
         let stt_unload_local_flag = std.sync.Atomic.new(false)
 
@@ -2220,6 +2240,80 @@ pub fn main() -> u8 {
                 }
                 std.sync.Sink.release(move ob_ev)
             }
+            let sb_task = fork {
+                let sb_ev = std.sync.Sink.share(ev_tx)
+                let sb_srv = server_state.share()
+                let sb_cfg_s = sb_bridge_cfg_shared.share()
+                let sb_out_tx = std.sync.Sink.share(sb_cmd_tx)
+                while (!stop_flag.load(.Relaxed)) {
+                    let (en, cfg, ded_l, s_host, s_port) = std.sync.Shared.with_mutex(sb_cfg_s) { mut b =>
+                        (b.0, b.1.clone(), b.2, b.3.clone(), b.4)
+                    }
+                    if (!en) {
+                        std.sync.Shared.with_mutex(sb_srv) { mut st => st.sb_proxy_connected = false }
+                        std.sys.Clock.sleep(std.time.millis(250))
+                        continue
+                    }
+                    match (tc_compat_streamerbot.check_sb_bridge_self_loop(cfg, ded_l, s_host, s_port)) {
+                        .Err(loop_err) => {
+                            std.sync.Shared.with_mutex(sb_srv) { mut st => st.sb_proxy_connected = false }
+                            let _ = sb_ev.try_send(.SbBridgeStatus { connected: false, status_text: "Self-loop blocked" })
+                            let _ = sb_ev.try_send(.Toast { msg: loop_err, is_err: true })
+                            std.sys.Clock.sleep(std.time.millis(1500))
+                            continue
+                        }
+                        .Ok(_) => ()
+                    }
+                    // Drain any queued proxy commands before/during connect
+                    let drained = std.sync.Shared.with_mutex(sb_srv) { mut st =>
+                        std.mem.take(mut st.sb_proxy_outbox)
+                    }
+                    for cmd in drained { let _ = sb_out_tx.try_send(cmd.clone()) }
+                    sb_stop.store(false, .Release)
+                    let sb_srv_st = sb_srv.share()
+                    let sb_srv_ev = sb_srv.share()
+                    let sb_srv_c = sb_srv.share()
+                    let ok = tc_compat_streamerbot.run_sb_bridge_once_with_cache(
+                        cfg, sb_stop, sb_cmd_ch,
+                        { bstate, _detail =>
+                            let is_conn = bstate == .Connected
+                            let lbl = if (bstate == .Connected) { "Connected" } else if (bstate == .Connecting) { "Connecting" } else if (bstate == .Error) { "Error" } else { "Disconnected" }
+                            std.sync.Shared.with_mutex(sb_srv_st) { mut st => st.sb_proxy_connected = is_conn }
+                            let _ = sb_ev.try_send(.SbBridgeStatus { connected: is_conn, status_text: lbl })
+                        },
+                        { bev =>
+                            let (px_on, _fwd_on) = std.sync.Shared.with_mutex(sb_srv_ev) { mut st =>
+                                let should_relay = st.sb_proxy_enabled && tc_compat_streamerbot.is_sb_custom_event(bev)
+                                if (should_relay) {
+                                    tc_ws.push_sb_custom_event(mut st, tc_compat_streamerbot.build_sb_raw_event_envelope(bev))
+                                }
+                                (st.sb_proxy_enabled, false)
+                            }
+                            let _ = px_on
+                        },
+                        { snap =>
+                            std.sync.Shared.with_mutex(sb_srv_c) { mut st =>
+                                st.sb_remote_actions = snap.actions.clone()
+                                st.sb_remote_globals = snap.globals.clone()
+                                st.sb_remote_session_globals = snap.session_globals.clone()
+                                st.sb_remote_commands = snap.commands.clone()
+                                st.sb_remote_code_triggers = snap.code_triggers.clone()
+                            }
+                        },
+                    )
+                    std.sync.Shared.release_mutex(move sb_srv_st)
+                    std.sync.Shared.release_mutex(move sb_srv_ev)
+                    std.sync.Shared.release_mutex(move sb_srv_c)
+                    std.sync.Shared.with_mutex(sb_srv) { mut st => st.sb_proxy_connected = false }
+                    if (stop_flag.load(.Relaxed)) { break }
+                    if (!cfg.auto_reconnect && ok) { break }
+                    std.sys.Clock.sleep(std.time.millis(1500))
+                }
+                std.sync.Sink.release(move sb_out_tx)
+                std.sync.Shared.release_mutex(move sb_cfg_s)
+                std.sync.Shared.release_mutex(move sb_srv)
+                std.sync.Sink.release(move sb_ev)
+            }
 
             sync_server_state(server_state, s)
             let _ = scene.step_host_with(s, mut sh, draw_desktop)
@@ -2445,9 +2539,19 @@ pub fn main() -> u8 {
                                 let _ = kk_ctrl_tx.try_send(.Some(tc_platforms.KickLiveConfig { channel: channel.clone() }))
                             }
                             .DisconnectKick => { kk_stop.store(true, .Release); let _ = kk_ctrl_tx.try_send(.None) }
-                            .ConnectTikTok { ws_url } => {
+                            .ConnectTikTok { ws_url, inbound_mode, tikfinity_ws_url, username, debug_logging } => {
                                 tt_stop.store(true, .Release)
-                                let _ = tt_ctrl_tx.try_send(.Some(tc_platforms.TikTokLiveConfig { ws_url: ws_url.clone() }))
+                                tt_debug_flag.store(debug_logging, .Release)
+                                let _ = tt_ctrl_tx.try_send(.Some(tc_platforms.TikTokLiveConfig {
+                                    ws_url: ws_url.clone()
+                                    username: username.clone()
+                                    inbound_mode: inbound_mode.clone()
+                                    tikfinity_ws_url: tikfinity_ws_url.clone()
+                                    debug_logging: debug_logging
+                                }))
+                            }
+                            .UpdateTikTokDebugLogging(en) => {
+                                tt_debug_flag.store(en, .Release)
                             }
                             .DisconnectTikTok => { tt_stop.store(true, .Release); let _ = tt_ctrl_tx.try_send(.None) }
                             .ConnectObs { host, port, password } => {
@@ -2904,8 +3008,41 @@ pub fn main() -> u8 {
                     let _ = skip_epoch.fetch_add(1u64, .AcqRel)
                     if (use_win) { tc_sherpa.win_flush() }
                 }
+                // Always forward queued Streamer.bot proxy commands to the live outbound bridge task
+                let sb_out_batch = std.sync.Shared.with_mutex(server_state) { mut st =>
+                    std.mem.take(mut st.sb_proxy_outbox)
+                }
+                for sbc in sb_out_batch {
+                    let _ = sb_cmd_tx.try_send(sbc.clone())
+                }
                 if (!was_tick || had_cmds || got_inbound) {
                     sync_server_state(server_state, state)
+                    let cur_sb_tuple = (
+                        state.sb_ws_out_enabled,
+                        tc_compat_streamerbot.SbBridgeConfig {
+                            host: state.sb_bridge_host.clone()
+                            port: (std.num.parse_u64(state.sb_bridge_port_text.trim()) ?? 8080u64).to_u16()
+                            endpoint: state.sb_bridge_endpoint.clone()
+                            password: state.sb_bridge_password.clone()
+                            auto_reconnect: state.sb_bridge_auto_reconnect
+                            forward_events: state.sb_bridge_forward_events
+                            proxy_unmatched: state.sb_bridge_proxy_unmatched
+                        },
+                        state.sb_dedicated_listener,
+                        state.sb_server_host.clone(),
+                        (std.num.parse_u64(state.sb_server_port_text.trim()) ?? 8080u64).to_u16(),
+                    )
+                    let sb_changed = std.sync.Shared.with_mutex(sb_bridge_cfg_shared) { mut prev =>
+                        if (prev.0 != cur_sb_tuple.0 || prev.1 != cur_sb_tuple.1 || prev.2 != cur_sb_tuple.2 || prev.3 != cur_sb_tuple.3 || prev.4 != cur_sb_tuple.4) {
+                            prev = cur_sb_tuple
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (sb_changed) {
+                        sb_stop.store(true, .Release)
+                    }
                     let cur_ph_cfg = build_plugin_host_config(state)
                     let ph_changed = std.sync.Shared.with_mutex(last_plugin_host_cfg_shared) { mut prev =>
                         if (cur_ph_cfg != prev) {
@@ -2932,6 +3069,7 @@ pub fn main() -> u8 {
             kk_stop.store(true, .Release)
             tt_stop.store(true, .Release)
             obs_stop.store(true, .Release)
+            sb_stop.store(true, .Release)
             panic_flag.store(true, .Release)
             let _ = skip_epoch.fetch_add(1u64, .AcqRel)
             if (s.loaded_config.load_error is .None) {
@@ -2964,6 +3102,8 @@ pub fn main() -> u8 {
             let _ = std.tasks.Task.join_ok(move kk_task)
             let _ = std.tasks.Task.join_ok(move tt_task)
             let _ = std.tasks.Task.join_ok(move ob_task)
+            let _ = std.tasks.Task.join_ok(move sb_task)
+            std.sync.Shared.release_mutex(move sb_bridge_cfg_shared)
         }
 
         s.avatar_textures.for_each { _k, id =>
@@ -3001,6 +3141,7 @@ pub fn main() -> u8 {
         std.sync.Sink.release(move ev_tx)
         std.sync.Sink.release(move srv_cmd_tx)
         std.sync.Sink.release(move obs_cmd_tx)
+        std.sync.Sink.release(move sb_cmd_tx)
         std.sync.Sink.release(move tw_ctrl_tx)
         std.sync.Sink.release(move tw_es_ctrl_tx)
         std.sync.Sink.release(move tw_out_tx)
@@ -3027,6 +3168,7 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move ev_ch)
         std.sync.Channel.release(move srv_cmd_ch)
         std.sync.Channel.release(move obs_cmd_ch)
+        std.sync.Channel.release(move sb_cmd_ch)
         std.sync.Channel.release(move tw_ctrl_ch)
         std.sync.Channel.release(move tw_es_ctrl_ch)
         std.sync.Channel.release(move tw_out_ch)

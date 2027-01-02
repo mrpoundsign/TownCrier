@@ -54,6 +54,7 @@ fn run_twitch_session_once(
     out_rx: std.sync.Channel<str>,
     on_status: (bool, str) -> (),
     on_event: tc_chat.Event -> (),
+    now_ms_fn: () -> i64,
 ) -> bool needs { tc_tls12.Tls12Sys } {
     let ch = normalize_twitch_channel(cfg.channel)
     if (ch.is_empty()) {
@@ -70,6 +71,8 @@ fn run_twitch_session_once(
         }
     }
     defer stream.close()
+    let gift_tracker = CommunityGiftTracker.new()
+    defer gift_tracker.reset()
 
     let login_lines = build_twitch_login_lines(cfg)
     for line in login_lines {
@@ -147,7 +150,7 @@ fn run_twitch_session_once(
                         }
                         continue
                     }
-                    if (parse_twitch_irc_line(line) is .Some(chat_ev)) {
+                    if (parse_twitch_irc_line_with_tracker(line, ch, mut gift_tracker, now_ms_fn()) is .Some(chat_ev)) {
                         on_event(chat_ev)
                     }
                 }
@@ -167,7 +170,7 @@ pub fn run_twitch_live(
     on_event: tc_chat.Event -> (),
 ) needs { tc_tls12.Tls12Sys } {
     let never_stop = std.sync.Atomic.new(false)
-    let _ = run_twitch_session_once(cfg, stop_flag, never_stop, out_rx, on_status, on_event)
+    let _ = run_twitch_session_once(cfg, stop_flag, never_stop, out_rx, on_status, on_event, { => 0 })
 }
 
 // Auto-reconnecting Twitch IRC session (1s -> 30s exponential backoff, instant cancel).
@@ -181,7 +184,9 @@ pub fn run_twitch_live_supervised(
 ) needs { tc_tls12.Tls12Sys, std.sys.Clock } {
     let sup = BackoffSupervisor.new(1000u64, 30000u64)
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
-        let had = run_twitch_session_once(cfg, stop_flag, global_stop, out_rx, on_status, on_event)
+        let had = run_twitch_session_once(cfg, stop_flag, global_stop, out_rx, on_status, on_event, { =>
+            (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        })
         if (stop_flag.load(.Relaxed) || global_stop.load(.Relaxed)) { break }
         if (had) { sup.reset() }
         let delay = sup.next_delay_ms()

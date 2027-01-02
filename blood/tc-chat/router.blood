@@ -899,16 +899,33 @@ pub fn event_kind_key(kind: EventKind) -> str {
 
 /// Formats any non-message event using Go's 19+ alert templates (`pkg/chat/router.go:453-595`).
 pub fn format_event_text(ev: Event, spoken_name: str, clean_msg: str, custom_tmpl: str) -> str {
+    let count_val = if (ev.count > 0) { ev.count } else { 1 }
     let tmpl = custom_tmpl.trim()
     if (tmpl.is_empty()) {
         tmpl = match (ev.kind) {
             .Sub => "{user} just subscribed!"
             .Resub => "{user} resubscribed for {months} months!"
-            .GiftSub => "{user} gifted {count} subscriptions!"
-            .GiftRedemption => if (!ev.recipient.trim().is_empty()) {
-                "{user} received a gift membership from {recipient}!"
+            .GiftSub => if (count_val == 1) {
+                if (!ev.recipient.trim().is_empty()) {
+                    "{user} gifted a subscription to {recipient}!"
+                } else {
+                    "{user} gifted a subscription!"
+                }
             } else {
-                "{user} received a gift membership!"
+                "{user} gifted {count} subscriptions!"
+            }
+            .GiftRedemption => if (!ev.recipient.trim().is_empty()) {
+                if (std.text.ascii_lower_str(ev.platform.trim()) == "twitch") {
+                    "{user} received a gift subscription from {recipient}!"
+                } else {
+                    "{user} received a gift membership from {recipient}!"
+                }
+            } else {
+                if (std.text.ascii_lower_str(ev.platform.trim()) == "twitch") {
+                    "{user} received a gift subscription!"
+                } else {
+                    "{user} received a gift membership!"
+                }
             }
             .SubUpgrade => if (!clean_msg.is_empty()) {
                 "{user} upgraded their subscription! {message}"
@@ -964,8 +981,19 @@ pub fn format_event_text(ev: Event, spoken_name: str, clean_msg: str, custom_tmp
             .Share => "{user} shared the stream!"
             _ => if (!clean_msg.is_empty()) { "{user}: {message}" } else { "{user}" }
         }
+    } else if (ev.kind == .GiftSub && count_val == 1) {
+        if (tmpl == "{user} gifted {count} subscriptions!") {
+            tmpl = if (!ev.recipient.trim().is_empty()) {
+                "{user} gifted a subscription to {recipient}!"
+            } else {
+                "{user} gifted a subscription!"
+            }
+        } else if (tmpl == "{user} gifted {count} memberships!") {
+            tmpl = "{user} gifted a membership!"
+        } else if (tmpl == "{user} gifted {count} Super Fan memberships!") {
+            tmpl = "{user} gifted a Super Fan membership!"
+        }
     }
-    let count_val = if (ev.count > 0) { ev.count } else { 1 }
     let months_val = if (ev.months > 0) { ev.months } else { 1 }
     let amt_s = format_amount(ev.amount)
     let curr = if (ev.currency.trim().is_empty()) { "USD" } else { ev.currency.trim() }
@@ -1203,4 +1231,28 @@ test "format_event_text covers 19+ TownCrier alert templates" {
     assert format_event_text(Event { kind: .CharityDonation, amount: 50.0, currency: "USD" }, "Mallory", "for kids", "") == "Mallory donated 50 USD! for kids"
     assert format_event_text(Event { kind: .Announcement }, "Niaj", "rules", "") == "Announcement from Niaj: rules"
     assert format_event_text(Event { kind: .Share }, "Olivia", "", "") == "Olivia shared the stream!"
+}
+
+test "format_event_text handles gift_sub singular/plural and platform-aware gift_redemption" {
+    // Default template singular/plural
+    assert format_event_text(Event { platform: "twitch", kind: .GiftSub, count: 5 }, "Alice", "", "") == "Alice gifted 5 subscriptions!"
+    assert format_event_text(Event { platform: "twitch", kind: .GiftSub, count: 1, recipient: "Bob" }, "Alice", "", "") == "Alice gifted a subscription to Bob!"
+    assert format_event_text(Event { platform: "twitch", kind: .GiftSub, count: 1 }, "Alice", "", "") == "Alice gifted a subscription!"
+    assert format_event_text(Event { platform: "twitch", kind: .GiftSub, count: 0 }, "Alice", "", "") == "Alice gifted a subscription!"
+
+    // Known config default templates rewrite to singular when count == 1
+    assert format_event_text(Event { platform: "twitch", kind: .GiftSub, count: 1, recipient: "Bob" }, "Alice", "", "{user} gifted {count} subscriptions!") == "Alice gifted a subscription to Bob!"
+    assert format_event_text(Event { platform: "twitch", kind: .GiftSub, count: 1 }, "Alice", "", "{user} gifted {count} subscriptions!") == "Alice gifted a subscription!"
+    assert format_event_text(Event { platform: "twitch", kind: .GiftSub, count: 3 }, "Alice", "", "{user} gifted {count} subscriptions!") == "Alice gifted 3 subscriptions!"
+    assert format_event_text(Event { platform: "youtube", kind: .GiftSub, count: 1 }, "Alice", "", "{user} gifted {count} memberships!") == "Alice gifted a membership!"
+    assert format_event_text(Event { platform: "tiktok", kind: .GiftSub, count: 1 }, "Alice", "", "{user} gifted {count} Super Fan memberships!") == "Alice gifted a Super Fan membership!"
+
+    // Custom user template is preserved verbatim
+    assert format_event_text(Event { platform: "twitch", kind: .GiftSub, count: 1 }, "Alice", "", "{user} dropped {count} hype sub(s)!") == "Alice dropped 1 hype sub(s)!"
+
+    // Platform-aware GiftRedemption default templates
+    assert format_event_text(Event { platform: "twitch", kind: .GiftRedemption, recipient: "Bob" }, "Alice", "", "") == "Alice received a gift subscription from Bob!"
+    assert format_event_text(Event { platform: "Twitch", kind: .GiftRedemption }, "Alice", "", "") == "Alice received a gift subscription!"
+    assert format_event_text(Event { platform: "youtube", kind: .GiftRedemption, recipient: "Bob" }, "Alice", "", "") == "Alice received a gift membership from Bob!"
+    assert format_event_text(Event { platform: "youtube", kind: .GiftRedemption }, "Alice", "", "") == "Alice received a gift membership!"
 }

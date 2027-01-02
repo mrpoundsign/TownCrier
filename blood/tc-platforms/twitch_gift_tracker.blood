@@ -1,0 +1,236 @@
+namespace tc_platforms
+
+// Correlates Twitch multi-gift summary events (EventSub community_sub_gift and
+// IRC submysterygift) with the individual sub_gift / subgift notifications that
+// follow them so those individual notifications are emitted as
+// tc_chat.EventKind.GiftRedemption instead of duplicate GiftSub TTS.
+// Port of pkg/platform/twitch/gift_tracker.go (#296).
+
+pub const DEFAULT_COMMUNITY_GIFT_BURST_TTL_MS: i64 = 30_000
+pub const MAX_COMMUNITY_GIFT_BURSTS: u64 = 256u64
+
+@derive(Eq, Show)
+pub struct CommunityGiftBurst {
+    pub channel: str
+    pub origin_id: str
+    pub gifter_key: str
+    pub remaining: i64
+    pub expires_at_ms: i64
+}
+
+pub struct CommunityGiftTracker {
+    pub ttl_ms: i64 = DEFAULT_COMMUNITY_GIFT_BURST_TTL_MS
+    pub bursts: Vec<CommunityGiftBurst> = []
+}
+
+pub fn CommunityGiftTracker.new() -> CommunityGiftTracker {
+    CommunityGiftTracker {}
+}
+
+pub fn gift_tracker_key(user_id: str, user_login: str, is_anon: bool) -> str {
+    let login = std.text.ascii_lower_str(user_login.trim())
+    if (is_anon || login == "ananonymousgifter" || login == "anonymous") {
+        return "anonymous"
+    }
+    if (!login.is_empty()) {
+        return "login:${login}"
+    }
+    let id = user_id.trim()
+    if (!id.is_empty()) {
+        return "id:${id}"
+    }
+    ""
+}
+
+fn ttl_or_default(t: CommunityGiftTracker) -> i64 {
+    if (t.ttl_ms > 0) {
+        t.ttl_ms
+    } else {
+        DEFAULT_COMMUNITY_GIFT_BURST_TTL_MS
+    }
+}
+
+pub fn CommunityGiftTracker.reset(mut t: CommunityGiftTracker) {
+    t.bursts = []
+}
+
+fn prune_expired(mut t: CommunityGiftTracker, now_ms: i64) {
+    if (t.bursts.len() == 0u64) {
+        return
+    }
+    let kept: Vec<CommunityGiftBurst> = []
+    for b in t.bursts {
+        if (b.remaining > 0 && now_ms < b.expires_at_ms) {
+            kept.push(b.clone())
+        }
+    }
+    t.bursts = kept
+}
+
+fn remove_burst_at(mut t: CommunityGiftTracker, idx: u64) {
+    let kept: Vec<CommunityGiftBurst> = []
+    for i in 0..t.bursts.len() {
+        if (i != idx) {
+            kept.push(t.bursts[i].clone())
+        }
+    }
+    t.bursts = kept
+}
+
+// Registers a community gift summary burst of `count` subscriptions.
+pub fn CommunityGiftTracker.record(
+    mut t: CommunityGiftTracker,
+    channel: str,
+    origin_id: str,
+    gifter_key: str,
+    count: i64,
+    now_ms: i64,
+) {
+    if (count <= 0) {
+        return
+    }
+    let ch = normalize_twitch_channel(channel)
+    let orig = origin_id.trim()
+    let gifter = std.text.ascii_lower_str(gifter_key.trim())
+    if (orig.is_empty() && gifter.is_empty()) {
+        return
+    }
+
+    prune_expired(mut t, now_ms)
+    let expires = now_ms + ttl_or_default(t)
+
+    if (!orig.is_empty()) {
+        for i in 0..t.bursts.len() {
+            if (t.bursts[i].channel == ch && t.bursts[i].origin_id == orig) {
+                t.bursts[i].remaining = count
+                t.bursts[i].expires_at_ms = expires
+                if (!gifter.is_empty()) {
+                    t.bursts[i].gifter_key = gifter
+                }
+                return
+            }
+        }
+    }
+
+    if (t.bursts.len() >= MAX_COMMUNITY_GIFT_BURSTS) {
+        remove_burst_at(mut t, 0u64)
+    }
+    t.bursts.push(CommunityGiftBurst {
+        channel: ch
+        origin_id: orig
+        gifter_key: gifter
+        remaining: count
+        expires_at_ms: expires
+    })
+}
+
+// Checks whether an individual sub_gift / subgift matches an active community
+// gift burst, decrementing its remaining count if matched.
+//
+// Matching rules:
+// 1. If `origin_id` is non-empty, match an active burst with exact `(channel, origin_id)`.
+// 2. Otherwise, or when a burst for `(channel, gifter_key)` was recorded without an
+//    `origin_id`, match the oldest active burst for `(channel, gifter_key)`.
+//    When both the incoming gift and a tracked burst have distinct non-empty origin IDs,
+//    they do not match so standalone gifts sent right after a community gift are preserved.
+pub fn CommunityGiftTracker.consume(
+    mut t: CommunityGiftTracker,
+    channel: str,
+    origin_id: str,
+    gifter_key: str,
+    now_ms: i64,
+) -> bool {
+    let ch = normalize_twitch_channel(channel)
+    let orig = origin_id.trim()
+    let gifter = std.text.ascii_lower_str(gifter_key.trim())
+
+    prune_expired(mut t, now_ms)
+
+    if (!orig.is_empty()) {
+        for i in 0..t.bursts.len() {
+            if (t.bursts[i].channel == ch && t.bursts[i].origin_id == orig && t.bursts[i].remaining > 0) {
+                t.bursts[i].remaining -= 1
+                if (t.bursts[i].remaining <= 0) {
+                    remove_burst_at(mut t, i)
+                }
+                return true
+            }
+        }
+    }
+
+    if (!gifter.is_empty()) {
+        for i in 0..t.bursts.len() {
+            let b = t.bursts[i]
+            if (b.channel != ch || b.gifter_key != gifter || b.remaining <= 0) {
+                continue
+            }
+            if (!orig.is_empty() && !b.origin_id.is_empty() && b.origin_id != orig) {
+                continue
+            }
+            t.bursts[i].remaining -= 1
+            if (t.bursts[i].remaining <= 0) {
+                remove_burst_at(mut t, i)
+            }
+            return true
+        }
+    }
+
+    false
+}
+
+test "gift_tracker_key normalizes anonymous, login, and user id keys" {
+    assert gift_tracker_key("1", "AnAnonymousGifter", false) == "anonymous"
+    assert gift_tracker_key("1", "alice", true) == "anonymous"
+    assert gift_tracker_key("1", "anonymous", false) == "anonymous"
+    assert gift_tracker_key("42", " Alice ", false) == "login:alice"
+    assert gift_tracker_key(" 42 ", "", false) == "id:42"
+    assert gift_tracker_key("", " ", false) == ""
+}
+
+test "community gift tracker matches origin id, gifter fallback, and preserves distinct standalone gifts" {
+    let tr = CommunityGiftTracker.new()
+
+    // Exact origin_id burst of 2
+    tr.record("#MyChannel", "orig-1", "login:alice", 2, 1000)
+    // Different channel does not match
+    assert !tr.consume("other", "orig-1", "login:alice", 1100)
+    // Distinct non-empty origin_id from same gifter does NOT match (preserves standalone gift!)
+    assert !tr.consume("mychannel", "orig-standalone", "login:alice", 1200)
+    // Exact origin_id consumes 1 of 2
+    assert tr.consume("mychannel", "orig-1", "login:alice", 1300)
+    // Missing origin_id falls back to gifter key and consumes 2 of 2
+    assert tr.consume("mychannel", "", "login:alice", 1400)
+    // Burst exhausted -> returns false
+    assert !tr.consume("mychannel", "orig-1", "login:alice", 1500)
+
+    // Duplicate origin_id updates existing burst remaining count & TTL
+    tr.record("mychannel", "orig-2", "login:bob", 1, 2000)
+    tr.record("mychannel", "orig-2", "login:bob", 2, 20000)
+    assert tr.consume("mychannel", "orig-2", "login:bob", 45000)
+    assert tr.consume("mychannel", "orig-2", "login:bob", 49999)
+    assert !tr.consume("mychannel", "orig-2", "login:bob", 50000)
+
+    // Burst recorded without origin_id matches incoming gift with origin_id via gifter fallback
+    tr.record("mychannel", "", "anonymous", 1, 60000)
+    assert tr.consume("mychannel", "irc-origin-9", "anonymous", 61000)
+    assert !tr.consume("mychannel", "irc-origin-10", "anonymous", 62000)
+}
+
+test "community gift tracker enforces 30s ttl, 256 cap, and reset" {
+    let tr = CommunityGiftTracker.new()
+    tr.record("ch", "exp-1", "login:eve", 3, 1000)
+    assert !tr.consume("ch", "exp-1", "login:eve", 31000)
+
+    for i in 0..260 {
+        tr.record("ch", "o-${i}", "login:u${i}", 1, 100000)
+    }
+    assert tr.bursts.len() == MAX_COMMUNITY_GIFT_BURSTS
+    // Oldest 4 evicted
+    assert !tr.consume("ch", "o-0", "login:u0", 100100)
+    assert !tr.consume("ch", "o-3", "login:u3", 100100)
+    assert tr.consume("ch", "o-4", "login:u4", 100100)
+    assert tr.consume("ch", "o-259", "login:u259", 100100)
+
+    tr.reset()
+    assert tr.bursts.len() == 0u64
+}

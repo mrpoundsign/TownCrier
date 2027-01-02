@@ -848,6 +848,22 @@ fn draw_platform_connection_card(s: DesktopState, sel_pi: u64, mut v: ui.View<De
                 tc_kit.secret_input(mut v, "kk_o", "Kick OAuth token (OS keyring)", pl.oauth_token, s.reveal_kick_oauth, .Fill, { move t => .SetPlatformOauth(sel_pi, t) }, .ToggleRevealKickOauth, .ClearKickOauth)
             }
         } else if (pl.id == "tiktok") {
+            let is_tf = tc_platforms.normalize_tiktok_inbound_mode(pl.tiktok_inbound_mode) == tc_platforms.TIKTOK_INBOUND_TIKFINITY
+            let src_idx: u64 = if (is_tf) { 1u64 } else { 0u64 }
+            let src_opts: [str; 2] = ["Direct (Built-in WebCast)", "TikFinity Desktop (Local WS)"]
+            v.row("tt_src_row", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.text("tt_srcl", "Inbound Source:", body_st)
+                tc_kit.segments(mut v, "tt_srcs", src_opts, src_idx) { idx =>
+                    .SetPlatformTikTokInboundMode(sel_pi, if (idx == 1u64) { tc_platforms.TIKTOK_INBOUND_TIKFINITY } else { tc_platforms.TIKTOK_INBOUND_DIRECT })
+                }
+            }
+            if (is_tf) {
+                v.col("tt_tf_url_c", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    v.text("tt_ul", "TikFinity WS URL (username optional):", lbl_st)
+                    tc_kit.text_input(mut v, "tt_tf_url", "ws://127.0.0.1:21213/", pl.tikfinity_ws_url, .Fill) { move t => .SetPlatformTikFinityWsUrl(sel_pi, t) }
+                }
+            }
+            tc_kit.toggle(mut v, "tt_dbg", "Enable TikTok Debug Logging (skipped history, empty chats & unknown frames)", pl.debug_logging, .TogglePlatformDebugLogging(sel_pi))
             v.row("tt_opts", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                 tc_kit.toggle(mut v, "tt_out", "Enable TikFinity Outbound Bridge", pl.tikfinity_outbound_enabled, .TogglePlatformTikfinityOutbound(sel_pi))
                 let lk_opts: [str; 3] = ["Off", "Ticker Only", "Show in Feed"]

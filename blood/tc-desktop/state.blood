@@ -325,6 +325,9 @@ pub struct PlatformRow {
     pub role_gated: bool = false
     pub paid_only: bool = false
     pub min_fan_club_level: i64 = 0
+    pub debug_logging: bool = false
+    pub tiktok_inbound_mode: str = "direct"
+    pub tikfinity_ws_url: str = "ws://127.0.0.1:21213/"
     pub tikfinity_outbound_enabled: bool = false
     pub custom_reward_id: str = ""
     pub mod_commands_enabled: bool = false
@@ -956,6 +959,9 @@ pub enum DesktopMsg {
     SetPlatformCustomRewardId(u64, str)
     TogglePlatformModCommands(u64)
     SetPlatformAccountName(u64, str)
+    TogglePlatformDebugLogging(u64)
+    SetPlatformTikTokInboundMode(u64, str)
+    SetPlatformTikFinityWsUrl(u64, str)
     TogglePlatformTikfinityOutbound(u64)
     ToggleRevealYoutubeOauth
     ToggleRevealKickOauth
@@ -1091,6 +1097,7 @@ pub enum DesktopMsg {
     SetSbServerPortText(str)
     ToggleSbBridgeAutoReconnect
     ToggleSbBridgeForwardEvents
+    ToggleSbBridgeProxyUnmatched
     SetSbBridgeHost(str)
     SetSbBridgePortText(str)
     SetSbBridgeEndpoint(str)
@@ -1465,6 +1472,9 @@ pub struct DesktopState {
     pub sb_server_port_text: str = "8080"
     pub sb_bridge_auto_reconnect: bool = true
     pub sb_bridge_forward_events: bool = false
+    pub sb_bridge_proxy_unmatched: bool = false
+    pub sb_bridge_connected: bool = false
+    pub sb_bridge_status: str = "Disconnected"
     pub sb_bridge_host: str = "127.0.0.1"
     pub sb_bridge_port_text: str = "8080"
     pub sb_bridge_endpoint: str = "/"
@@ -3675,6 +3685,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
     let voice_disp = active_default_voice(s)
     let broadcaster = ""
     let skip_by_rule = false
+    let notif_enabled = true
     if (find_platform_idx(s, plat) is .Some(pi)) {
         let pr = s.platforms[pi]
         if (!pr.default_voice.is_empty()) {
@@ -3713,16 +3724,24 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
             .Sub => "sub"
             .Resub => "resub"
             .GiftSub => "gift_sub"
+            .GiftRedemption => "gift_redemption"
             .Cheer => "cheer"
             .SuperChat => "super_chat"
             .Gift => "gift"
             .Raid => "raid"
             .Follow => "follow"
+            .Share => "share"
             .Redemption => "redemption"
             _ => ""
         }
         let tpl = if (!ev_key.is_empty()) {
             let eff_n = resolve_effective_notification(s, pi, ev_key)
+            let is_configured = pr.notifications.contains(ev_key)
+                || s.global_notifications.contains(ev_key)
+                || (is_shared_notification_key(ev_key) && !pr.notification_overrides.contains(ev_key))
+            if (is_configured) {
+                notif_enabled = eff_n.enabled
+            }
             if (!eff_n.template.trim().is_empty()) {
                 eff_n.template.clone()
             } else {
@@ -3804,7 +3823,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
     let accepted = if (skip_by_rule || is_held) {
         false
     } else {
-        s.session.handle_event_opts(move ev, now_ms, true, broadcaster, s.ignore_broadcaster)
+        s.session.handle_event_with_notif(move ev, now_ms, true, broadcaster, s.ignore_broadcaster, notif_enabled)
     }
     let st = if (is_held) {
         "Held"
@@ -4472,6 +4491,10 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             s.sb_preview_scripts = csharp_scripts
             s.sb_import_status = report.clone()
             toast(mut s, report, false)
+        }
+        .SbBridgeStatus { connected, status_text } => {
+            s.sb_bridge_connected = connected
+            s.sb_bridge_status = status_text
         }
         .CSharpSidecarResult { ok, detail, output } => {
             s.csharp_status = if (output.is_empty()) { detail.clone() } else { "${detail}: ${output}" }
@@ -5705,7 +5728,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                         }
                         _ => ()
                     }
-                } else if (!p.channel.trim().is_empty()) {
+                } else if (!p.channel.trim().is_empty() || (p.id == "tiktok" && tc_platforms.normalize_tiktok_inbound_mode(p.tiktok_inbound_mode) == tc_platforms.TIKTOK_INBOUND_TIKFINITY)) {
                     s.platforms[i].status_text = "Connecting..."
                     match (p.id) {
                         "twitch" => emit_cmd(mut s, .ConnectTwitch {
@@ -5717,7 +5740,13 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                         })
                         "youtube" => emit_cmd(mut s, .ConnectYouTube { channel_or_url: p.channel.trim() })
                         "kick" => emit_cmd(mut s, .ConnectKick { channel: p.channel.trim() })
-                        "tiktok" => emit_cmd(mut s, .ConnectTikTok { ws_url: p.channel.trim() })
+                        "tiktok" => emit_cmd(mut s, .ConnectTikTok {
+                            ws_url: p.channel.trim()
+                            inbound_mode: p.tiktok_inbound_mode.clone()
+                            tikfinity_ws_url: p.tikfinity_ws_url.clone()
+                            username: p.channel.trim()
+                            debug_logging: p.debug_logging
+                        })
                         _ => ()
                     }
                 } else {
@@ -8249,7 +8278,13 @@ pub fn auto_connect_enabled_platforms(mut s: DesktopState) {
             }
             "youtube" => emit_cmd(mut s, .ConnectYouTube { channel_or_url: p.channel.trim() })
             "kick" => emit_cmd(mut s, .ConnectKick { channel: p.channel.trim() })
-            "tiktok" => emit_cmd(mut s, .ConnectTikTok { ws_url: p.channel.trim() })
+            "tiktok" => emit_cmd(mut s, .ConnectTikTok {
+                ws_url: p.channel.trim()
+                inbound_mode: p.tiktok_inbound_mode.clone()
+                tikfinity_ws_url: p.tikfinity_ws_url.clone()
+                username: p.channel.trim()
+                debug_logging: p.debug_logging
+            })
             _ => ()
         }
     }

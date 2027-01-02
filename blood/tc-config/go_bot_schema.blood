@@ -407,6 +407,7 @@ pub struct GoBotStreamerBotConfig {
     @std.Json(omit_empty)
     pub bridge_endpoint: str = GO_DEFAULT_STREAMERBOT_ENDPOINT
     pub bridge_forward_events: bool = false
+    pub bridge_proxy_unmatched: bool = false
     pub debug_logging: bool = false
     pub allow_csharp_oauth_credentials: bool = false
 }

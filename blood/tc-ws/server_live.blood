@@ -57,6 +57,16 @@ pub struct LiveServerState {
     pub cookie_key: Vec<u8> = []
     pub auth_epoch: u64 = 1u64
     pub sb_ws_password: str = ""
+    pub sb_proxy_enabled: bool = false
+    pub sb_proxy_connected: bool = false
+    pub sb_remote_actions: Vec<tc_compat_streamerbot.SbRemoteAction> = []
+    pub sb_remote_globals: Map<str, str> = Map.new()
+    pub sb_remote_session_globals: Map<str, str> = Map.new()
+    pub sb_remote_commands: Vec<tc_compat_streamerbot.SbCommandInfo> = []
+    pub sb_remote_code_triggers: Vec<tc_compat_streamerbot.SbCodeTriggerInfo> = []
+    pub sb_custom_event_rev: u64 = 0u64
+    pub sb_custom_event_queue: Vec<(u64, str)> = []
+    pub sb_proxy_outbox: Vec<tc_compat_streamerbot.SbBridgeCommand> = []
     pub active_subtitle: str = ""
     pub subtitle_visible: bool = false
     pub subtitle_is_partial: bool = false
@@ -203,6 +213,18 @@ struct WsServerClient {
     rx_buf: std.bytes.Bytes
     sb_sess: tc_compat_streamerbot.SbWsSession
     auth_epoch: u64
+    last_sb_ev_rev: u64 = 0u64
+}
+
+pub const MAX_SB_CUSTOM_EVENT_QUEUE: u64 = 64u64
+
+pub fn push_sb_custom_event(mut st: LiveServerState, raw_envelope: str) {
+    st.sb_custom_event_rev += 1u64
+    st.sb_custom_event_queue.push((st.sb_custom_event_rev, raw_envelope.clone()))
+    if (st.sb_custom_event_queue.len() > MAX_SB_CUSTOM_EVENT_QUEUE) {
+        let drop_n = st.sb_custom_event_queue.len() - MAX_SB_CUSTOM_EVENT_QUEUE
+        st.sb_custom_event_queue = st.sb_custom_event_queue.slice(drop_n, st.sb_custom_event_queue.len())
+    }
 }
 
 pub const MAX_PLUGIN_EVENT_LOG_LEN: u64 = 256u64
@@ -1335,11 +1357,20 @@ fn accept_http_client(
 
     // WebSocket Upgrade: /sb-ws (@streamerbot/client compatible)
     if (req.method == "GET" && req.path == "/sb-ws" && req.upgrade == "websocket" && !req.sec_ws_key.is_empty()) {
-        let (pw, acts, cur_epoch, reject_non_loopback) = std.sync.Shared.with_mutex(shared) { mut st =>
+        let (pw, acts, cur_epoch, reject_non_loopback, p_en, r_acts, r_gl, r_sgl, r_cmds, r_cts, ev_rev) = std.sync.Shared.with_mutex(shared) { mut st =>
             let list: Vec<(str, str, bool)> = []
             for (aid, anm) in st.actions_summary { list.push((aid.clone(), anm.clone(), true)) }
             let non_lo_unauth = !tc_core_utils.is_loopback_host(st.bind_host) && st.sb_ws_password.trim().is_empty() && effective_master_token(st).is_empty()
-            (st.sb_ws_password.clone(), list, st.auth_epoch, non_lo_unauth)
+            (
+                st.sb_ws_password.clone(), list, st.auth_epoch, non_lo_unauth,
+                st.sb_proxy_enabled && st.sb_proxy_connected,
+                st.sb_remote_actions.clone(),
+                st.sb_remote_globals.clone(),
+                st.sb_remote_session_globals.clone(),
+                st.sb_remote_commands.clone(),
+                st.sb_remote_code_triggers.clone(),
+                st.sb_custom_event_rev,
+            )
         }
         if (reject_non_loopback) {
             let resp = format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"sb_ws_requires_password_on_lan\"}")
@@ -1357,6 +1388,12 @@ fn accept_http_client(
             salt: if (pw.is_empty()) { "" } else { "tc-sb-salt" }
             challenge: if (pw.is_empty()) { "" } else { "tc-sb-chal" }
             actions: acts
+            proxy_enabled: p_en
+            remote_actions: r_acts
+            remote_globals: r_gl
+            remote_session_globals: r_sgl
+            remote_commands: r_cmds
+            remote_code_triggers: r_cts
         }
         let hello = tc_compat_streamerbot.build_sb_hello_json(sess.instance_id, sess.version, sess.salt, sess.challenge)
         let hframe = ws_encode_server_frame(1u8, std.bytes.of_str(hello).view_of())
@@ -1365,7 +1402,7 @@ fn accept_http_client(
         }
         std.sys.Net.set_nonblocking(client, true) catch { _ => () }
         ws_clients.push(WsServerClient {
-            fd: move client, kind: 1u8, read_only: false, rx_buf: std.bytes.Bytes.new(), sb_sess: sess, auth_epoch: cur_epoch
+            fd: move client, kind: 1u8, read_only: false, rx_buf: std.bytes.Bytes.new(), sb_sess: sess, auth_epoch: cur_epoch, last_sb_ev_rev: ev_rev
         })
         return
     }
@@ -2535,7 +2572,20 @@ fn pump_ws_clients(
                     }
                 } else if (opcode == 1u8 && cli.kind == 1u8) {
                     let txt = std.text.from_utf8(payload) catch { _ => "" }
+                    std.sync.Shared.with_mutex(shared) { mut st =>
+                        let acts: Vec<(str, str, bool)> = []
+                        for (aid, anm) in st.actions_summary { acts.push((aid.clone(), anm.clone(), true)) }
+                        cli.sb_sess.actions = acts
+                        cli.sb_sess.proxy_enabled = st.sb_proxy_enabled && st.sb_proxy_connected
+                        cli.sb_sess.remote_actions = st.sb_remote_actions.clone()
+                        cli.sb_sess.remote_globals = st.sb_remote_globals.clone()
+                        cli.sb_sess.remote_session_globals = st.sb_remote_session_globals.clone()
+                        cli.sb_sess.remote_commands = st.sb_remote_commands.clone()
+                        cli.sb_sess.remote_code_triggers = st.sb_remote_code_triggers.clone()
+                    }
                     let prev_n = cli.sb_sess.dispatched_actions.len()
+                    let prev_pa = cli.sb_sess.proxied_actions.len()
+                    let prev_pt = cli.sb_sess.proxied_code_triggers.len()
                     let reply_s = cli.sb_sess.handle_message(txt)
                     let new_n = cli.sb_sess.dispatched_actions.len()
                     if (new_n > prev_n) {
@@ -2543,10 +2593,45 @@ fn pump_ws_clients(
                             let _ = cmd_tx.try_send(.TriggerAction(cli.sb_sess.dispatched_actions[di].clone()))
                         }
                     }
+                    let new_pa = cli.sb_sess.proxied_actions.len()
+                    let new_pt = cli.sb_sess.proxied_code_triggers.len()
+                    if (new_pa > prev_pa || new_pt > prev_pt) {
+                        std.sync.Shared.with_mutex(shared) { mut st =>
+                            for pi in prev_pa..new_pa {
+                                let pa = cli.sb_sess.proxied_actions[pi]
+                                let tgt = if (!pa.action_id.is_empty()) { pa.action_id.clone() } else { pa.action_name.clone() }
+                                st.sb_proxy_outbox.push(.DoAction { target: tgt, args: pa.args.clone() })
+                            }
+                            for ti in prev_pt..new_pt {
+                                let pt = cli.sb_sess.proxied_code_triggers[ti]
+                                st.sb_proxy_outbox.push(.ExecuteCodeTrigger { trigger_name: pt.trigger_name.clone(), args: pt.args.clone() })
+                            }
+                        }
+                    }
                     let out = ws_encode_server_frame(1u8, std.bytes.of_str(reply_s).view_of())
                     std.sys.Net.send(cli.fd, out.view_of()) catch { _ => keep = false }
                 }
             }
+        }
+        // Relay upstream General.Custom events verbatim to subscribed /sb-ws clients
+        if (keep && cli.kind == 1u8) {
+            let pending_evs = std.sync.Shared.with_mutex(shared) { mut st =>
+                let list: Vec<(u64, str)> = []
+                if (st.sb_custom_event_rev != cli.last_sb_ev_rev && cli.sb_sess.should_receive_event("General", "Custom")) {
+                    for (rev, env_j) in st.sb_custom_event_queue {
+                        if (rev > cli.last_sb_ev_rev) {
+                            list.push((rev, env_j.clone()))
+                        }
+                    }
+                }
+                (st.sb_custom_event_rev, list)
+            }
+            for (_rev, env_j) in pending_evs.1 {
+                let frame = ws_encode_server_frame(1u8, std.bytes.of_str(env_j).view_of())
+                std.sys.Net.send(cli.fd, frame.view_of()) catch { _ => keep = false }
+                if (!keep) { break }
+            }
+            cli.last_sb_ev_rev = pending_evs.0
         }
         if (keep) {
             ws_clients.push(move cli)
@@ -3090,6 +3175,129 @@ test "live control server: encrypted overlay cookie, /api/overlay/avatar ETag/30
         std.sync.Channel.release(move ch)
         std.sync.Shared.release_mutex(move av_shared)
         std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "live control server: GET /overlay/chat?token=... re-mints overlay cookie across server restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Server 1: mint initial cookie with fresh random cookie_key and overlay_token "restart-tok"
+        let old_cookie = ""
+        let key1 = generate_overlay_cookie_key()
+        let shared1 = std.sync.Shared.new_mutex(LiveServerState {
+            overlay_token: "restart-tok"
+            overlay_mode: "individual"
+            chat_overlay_enabled: true
+            cookie_key: key1
+            recent_feed: [OverlayFeedItem { platform: "twitch", user: "alice", text: "hi" }]
+        })
+        let av1 = std.sync.Shared.new_mutex(AvatarStore {})
+        let ch1 = std.sync.Channel.new<ServerCmd>(4)
+        let sink1 = ch1.sink()
+        let stop1 = std.sync.Atomic.new(false)
+        let ready1 = std.sync.Atomic.new(0u64)
+        scope {
+            let srv1 = fork {
+                let ss = shared1.share()
+                let avs = av1.share()
+                let sk = std.sync.Sink.share(sink1)
+                run_control_server_bound_with_avatars("127.0.0.1", 0u16, ss, avs, sk, stop1) { ok, p, _msg =>
+                    if (ok) { ready1.store(p.to_u64(), .Release) }
+                }
+                std.sync.Shared.release_mutex(move ss)
+                std.sync.Shared.release_mutex(move avs)
+                std.sync.Sink.release(move sk)
+            }
+            let port1: u16 = 0u16
+            for _ in 0..80 {
+                let p = ready1.load(.Acquire)
+                if (p > 0u64) { port1 = p.to_u16(); break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert port1 > 0u16
+            let addr1 = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port1 }
+            let init_r = http_roundtrip(addr1, "GET /overlay/chat?token=restart-tok HTTP/1.1\r\nHost: 127.0.0.1:${port1}\r\n\r\n")
+            assert init_r.contains("200 OK") && init_r.contains("Set-Cookie: tc_overlay_token=")
+            for ln in init_r.split("\r\n") {
+                if (ln.starts_with("Set-Cookie: tc_overlay_token=")) {
+                    let rest = ln[29..ln.len()].clone()
+                    let sc = rest.find(";") catch { NotFound { .. } => rest.len() }
+                    old_cookie = rest[0..sc].trim()
+                    break
+                }
+            }
+            stop1.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move srv1)
+        }
+        std.sync.Sink.release(move sink1)
+        std.sync.Channel.release(move ch1)
+        std.sync.Shared.release_mutex(move av1)
+        std.sync.Shared.release_mutex(move shared1)
+        assert !old_cookie.is_empty()
+
+        // Server 2: restart with SAME overlay_token "restart-tok" and a fresh ephemeral signing key
+        let key2 = generate_overlay_cookie_key()
+        let shared2 = std.sync.Shared.new_mutex(LiveServerState {
+            overlay_token: "restart-tok"
+            overlay_mode: "individual"
+            chat_overlay_enabled: true
+            cookie_key: key2
+            recent_feed: [OverlayFeedItem { platform: "twitch", user: "alice", text: "after restart" }]
+        })
+        let av2 = std.sync.Shared.new_mutex(AvatarStore {})
+        let ch2 = std.sync.Channel.new<ServerCmd>(4)
+        let sink2 = ch2.sink()
+        let stop2 = std.sync.Atomic.new(false)
+        let ready2 = std.sync.Atomic.new(0u64)
+        scope {
+            let srv2 = fork {
+                let ss = shared2.share()
+                let avs = av2.share()
+                let sk = std.sync.Sink.share(sink2)
+                run_control_server_bound_with_avatars("127.0.0.1", 0u16, ss, avs, sk, stop2) { ok, p, _msg =>
+                    if (ok) { ready2.store(p.to_u64(), .Release) }
+                }
+                std.sync.Shared.release_mutex(move ss)
+                std.sync.Shared.release_mutex(move avs)
+                std.sync.Sink.release(move sk)
+            }
+            let port2: u16 = 0u16
+            for _ in 0..80 {
+                let p = ready2.load(.Acquire)
+                if (p > 0u64) { port2 = p.to_u16(); break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert port2 > 0u16
+            let addr2 = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port2 }
+
+            // 1. Stale cookie from server 1 is rejected with 403 Forbidden (unauthorized)
+            let stale_r = http_roundtrip(addr2, "GET /api/overlay/chat HTTP/1.1\r\nHost: 127.0.0.1:${port2}\r\nCookie: tc_overlay_token=${old_cookie}\r\n\r\n")
+            assert stale_r.contains("403 Forbidden") && stale_r.contains("unauthorized")
+
+            // 2. Re-fetching /overlay/chat?token=restart-tok carrying stale cookie returns 200 OK and mints fresh cookie
+            let reauth_r = http_roundtrip(addr2, "GET /overlay/chat?token=restart-tok HTTP/1.1\r\nHost: 127.0.0.1:${port2}\r\nCookie: tc_overlay_token=${old_cookie}\r\n\r\n")
+            assert reauth_r.contains("200 OK") && reauth_r.contains("Set-Cookie: tc_overlay_token=")
+            let fresh_cookie = ""
+            for ln in reauth_r.split("\r\n") {
+                if (ln.starts_with("Set-Cookie: tc_overlay_token=")) {
+                    let rest = ln[29..ln.len()].clone()
+                    let sc = rest.find(";") catch { NotFound { .. } => rest.len() }
+                    fresh_cookie = rest[0..sc].trim()
+                    break
+                }
+            }
+            assert !fresh_cookie.is_empty() && fresh_cookie != old_cookie
+
+            // 3. Subsequent /api/overlay/chat with fresh cookie succeeds with 200 OK
+            let ok_r = http_roundtrip(addr2, "GET /api/overlay/chat HTTP/1.1\r\nHost: 127.0.0.1:${port2}\r\nCookie: tc_overlay_token=${fresh_cookie}\r\n\r\n")
+            assert ok_r.contains("200 OK") && ok_r.contains("after restart")
+
+            stop2.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move srv2)
+        }
+        std.sync.Sink.release(move sink2)
+        std.sync.Channel.release(move ch2)
+        std.sync.Shared.release_mutex(move av2)
+        std.sync.Shared.release_mutex(move shared2)
     }
 }
 

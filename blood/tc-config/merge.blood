@@ -255,7 +255,7 @@ fn is_go_omitempty_scalar(path: str, key: str) -> bool {
     if (path.starts_with("platforms.")) {
         let rest = path[10..path.len()]
         if (!rest.contains(".")) {
-            return key == "tikfinity_outbound_enabled"
+            return key == "debug_logging" || key == "tikfinity_outbound_enabled"
         }
         if (rest.ends_with(".overrides")) {
             return key == "allow_broadcaster_mentions" || key == "coalesce_consecutive_seconds" ||
@@ -294,7 +294,7 @@ fn is_go_omitempty_scalar(path: str, key: str) -> bool {
     }
     if (path == "bot.streamerbot") {
         return key == "allow_csharp_oauth_credentials" || key == "bridge_forward_events" ||
-            key == "bridge_port" || key == "debug_logging" ||
+            key == "bridge_port" || key == "bridge_proxy_unmatched" || key == "debug_logging" ||
             key == "dedicated_listener" || key == "server_port"
     }
     if (path == "bot.actions[]") {

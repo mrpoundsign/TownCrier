@@ -24,6 +24,80 @@ pub struct SbBridgeConfig {
     pub password: str = ""
     pub auto_reconnect: bool = true
     pub forward_events: bool = false
+    pub proxy_unmatched: bool = false
+}
+
+pub fn sb_normalize_host(raw: str) -> str {
+    let h = raw.trim()
+    if (h.starts_with("[") && h.ends_with("]") && h.len() >= 2u64) {
+        h = h[1..(h.len() - 1u64)].trim()
+    }
+    let low = std.text.ascii_lower_str(h)
+    if (low.starts_with("::ffff:")) {
+        return low[7..low.len()].clone()
+    }
+    low
+}
+
+pub fn sb_is_wildcard_host(raw: str) -> bool {
+    let h = sb_normalize_host(raw)
+    h.is_empty() || h == "0.0.0.0" || h == "::"
+}
+
+pub fn sb_is_loopback_host(raw: str) -> bool {
+    let h = sb_normalize_host(raw)
+    if (h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1") {
+        return true
+    }
+    h.starts_with("127.")
+}
+
+pub fn sb_hosts_collide(server_host: str, bridge_host: str) -> bool {
+    let sh = sb_normalize_host(server_host)
+    let bh = sb_normalize_host(bridge_host)
+    if (sh == bh) { return true }
+    let s_loop = sb_is_loopback_host(sh)
+    let b_loop = sb_is_loopback_host(bh)
+    let s_wild = sb_is_wildcard_host(sh)
+    let b_wild = sb_is_wildcard_host(bh)
+    (s_loop || s_wild) && (b_loop || b_wild)
+}
+
+/// Checks whether connecting the outbound Streamer.bot bridge would self-loop back into
+/// TownCrier's own dedicated listener. Returns Ok(addr) when safe, Err(reason) on collision.
+pub fn check_sb_bridge_self_loop(
+    cfg: SbBridgeConfig,
+    dedicated_listener: bool,
+    server_host: str,
+    server_port: u16,
+) -> Result<str, str> {
+    let addr = build_sb_bridge_url(cfg)
+    if (!dedicated_listener) {
+        return .Ok(addr)
+    }
+    let eff_bp = if (cfg.port == 0u16) { 8080u16 } else { cfg.port }
+    let eff_sp = if (server_port == 0u16) { 8080u16 } else { server_port }
+    let eff_sh = if (server_host.trim().is_empty()) { "127.0.0.1" } else { server_host.trim() }
+    let eff_bh = if (cfg.host.trim().is_empty()) { "127.0.0.1" } else { cfg.host.trim() }
+    if (eff_bp == eff_sp && sb_hosts_collide(eff_sh, eff_bh)) {
+        return .Err("refusing to connect outbound Streamer.bot bridge to ${addr}: matches TownCrier's own dedicated listener on ${eff_sh}:${eff_sp} (self-loop)")
+    }
+    .Ok(addr)
+}
+
+pub fn is_sb_custom_event(ev: SbBridgeEvent) -> bool {
+    std.text.eq_ignore_ascii_case(ev.source.trim(), "General") &&
+        std.text.eq_ignore_ascii_case(ev.event_type.trim(), "Custom")
+}
+
+/// Builds a raw General.Custom event envelope preserving upstream `data_json` verbatim.
+pub fn build_sb_raw_event_envelope(ev: SbBridgeEvent) -> str {
+    let dj = if (ev.data_json.trim().is_empty()) { "{}" } else { ev.data_json.trim() }
+    if (!ev.timestamp.trim().is_empty()) {
+        build_sb_event_envelope(ev.source, ev.event_type, ev.timestamp, dj)
+    } else {
+        build_sb_event_json(ev.source, ev.event_type, dj)
+    }
 }
 
 @derive(Eq, Show)
@@ -166,6 +240,14 @@ pub fn build_sb_get_global_req(id: str, variable: str, persisted: bool) -> str {
     "{\"request\":\"GetGlobal\",\"id\":${jquote(id)},\"variable\":${jquote(variable)},\"persisted\":${jbool(persisted)}}"
 }
 
+pub fn build_sb_get_commands_req(id: str) -> str {
+    "{\"request\":\"GetCommands\",\"id\":${jquote(id)}}"
+}
+
+pub fn build_sb_get_code_triggers_req(id: str) -> str {
+    "{\"request\":\"GetCodeTriggers\",\"id\":${jquote(id)}}"
+}
+
 pub fn build_sb_execute_code_trigger_req(id: str, trigger_name: str, args: Map<str, str>) -> str {
     if (args.len() > 0u64) {
         "{\"request\":\"ExecuteCodeTrigger\",\"id\":${jquote(id)},\"triggerName\":${jquote(trigger_name)},\"args\":${encode_string_map_json(args)}}"
@@ -238,6 +320,167 @@ pub fn parse_sb_remote_actions(raw_json: str) -> Vec<SbRemoteAction> {
     out
 }
 
+pub fn parse_sb_remote_globals(raw_json: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let vars_opt: Option<std.json.Cursor> = try { .Some(cur.field("variables")?) } catch { _ => .None }
+    let .Some(vc_val) = vars_opt else { return out }
+    let vc = vc_val
+    loop {
+        let f_opt = vc.next_field() catch { _ => .None }
+        let .Some(f) = f_opt else { break }
+        let k = f.key_str() catch { _ => continue }
+        let is_obj = try { f.value.kind()? is .Object } catch { _ => false }
+        let val_s = if (is_obj) {
+            try {
+                f.value.field("value")?.as_str()?
+            } catch {
+                _ => try {
+                    let raw = f.value.field("value")?.raw()?
+                    let s = std.text.from_utf8_slice(raw)?
+                    if (s == "null") { "" } else { s }
+                } catch { _ => "" }
+            }
+        } else {
+            try {
+                f.value.as_str()?
+            } catch {
+                _ => try {
+                    let raw = f.value.raw()?
+                    let s = std.text.from_utf8_slice(raw)?
+                    if (s == "null") { "" } else { s }
+                } catch { _ => "" }
+            }
+        }
+        out.insert(k, val_s)
+    }
+    out
+}
+
+pub fn parse_sb_remote_commands(raw_json: str) -> Vec<SbCommandInfo> {
+    let out: Vec<SbCommandInfo> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = try { .Some(cur.field("commands")?) } catch { _ => .None }
+    let .Some(arr_v) = arr_opt else { return out }
+    let arr = arr_v
+    loop {
+        let eo = arr.next_elem() catch { _ => .None }
+        let .Some(el) = eo else { break }
+        let id = json_str_sb(el, "id")
+        let name = json_str_sb(el, "name")
+        if (id.is_empty() && name.is_empty()) { continue }
+        let cmds: Vec<str> = []
+        let c_opt: Option<std.json.Cursor> = try { .Some(el.field("commands")?) } catch { _ => .None }
+        if (c_opt is .Some(cc_v)) {
+            let cc = cc_v
+            loop {
+                let ceo = cc.next_elem() catch { _ => .None }
+                let .Some(ce) = ceo else { break }
+                let cs = try { ce.as_str()? } catch { _ => "" }
+                if (!cs.trim().is_empty()) { cmds.push(cs) }
+            }
+        }
+        let sources = try { el.field("sources")?.as_i64()? } catch { _ => 1 }
+        out.push(SbCommandInfo {
+            id: id
+            name: name
+            enabled: json_bool_sb(el, "enabled", true)
+            group: json_str_sb(el, "group")
+            commands: cmds
+            case_sensitive: json_bool_sb(el, "caseSensitive", false)
+            sources: sources
+        })
+    }
+    out
+}
+
+pub fn parse_sb_remote_code_triggers(raw_json: str) -> Vec<SbCodeTriggerInfo> {
+    let out: Vec<SbCodeTriggerInfo> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = try { .Some(cur.field("triggers")?) } catch { _ => .None }
+    let .Some(arr_v) = arr_opt else { return out }
+    let arr = arr_v
+    loop {
+        let eo = arr.next_elem() catch { _ => .None }
+        let .Some(el) = eo else { break }
+        let name = json_str_sb(el, "name")
+        let ev_name = json_str_sb(el, "eventName")
+        if (name.is_empty() && ev_name.is_empty()) { continue }
+        let cat = json_str_sb(el, "category")
+        out.push(SbCodeTriggerInfo {
+            name: name
+            event_name: ev_name
+            category: if (cat.is_empty()) { "Custom" } else { cat }
+        })
+    }
+    out
+}
+
+/// Merges local and remote actions; local wins on case-insensitive ID match.
+pub fn merge_sb_actions(local: [(str, str, bool)], remote: [SbRemoteAction]) -> Vec<(str, str, bool)> {
+    let out: Vec<(str, str, bool)> = []
+    let seen: Set<str> = Set.new()
+    for (aid, nm, en) in local {
+        out.push((aid.clone(), nm.clone(), en))
+        let low = std.text.ascii_lower_str(aid.trim())
+        if (!low.is_empty()) { let _ = seen.insert(low) }
+    }
+    for ra in remote {
+        let low = std.text.ascii_lower_str(ra.id.trim())
+        if (!low.is_empty() && seen.contains(low)) { continue }
+        if (!low.is_empty()) { let _ = seen.insert(low) }
+        out.push((ra.id.clone(), ra.name.clone(), ra.enabled))
+    }
+    out
+}
+
+/// Merges local and remote globals; local wins on exact key match.
+pub fn merge_sb_globals(local: Map<str, str>, remote: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    remote.for_each { k, v => out.insert(k.clone(), v.clone()) }
+    local.for_each { k, v => out.insert(k.clone(), v.clone()) }
+    out
+}
+
+/// Merges local and remote commands; local wins on case-insensitive ID match.
+pub fn merge_sb_commands(local: [SbCommandInfo], remote: [SbCommandInfo]) -> Vec<SbCommandInfo> {
+    let out: Vec<SbCommandInfo> = []
+    let seen: Set<str> = Set.new()
+    for c in local {
+        out.push(c.clone())
+        let low = std.text.ascii_lower_str(c.id.trim())
+        if (!low.is_empty()) { let _ = seen.insert(low) }
+    }
+    for rc in remote {
+        let low = std.text.ascii_lower_str(rc.id.trim())
+        if (!low.is_empty() && seen.contains(low)) { continue }
+        if (!low.is_empty()) { let _ = seen.insert(low) }
+        out.push(rc.clone())
+    }
+    out
+}
+
+/// Merges local and remote code triggers; local wins on case-insensitive name match.
+pub fn merge_sb_code_triggers(local: [SbCodeTriggerInfo], remote: [SbCodeTriggerInfo]) -> Vec<SbCodeTriggerInfo> {
+    let out: Vec<SbCodeTriggerInfo> = []
+    let seen: Set<str> = Set.new()
+    for ct in local {
+        out.push(ct.clone())
+        let low = std.text.ascii_lower_str(ct.name.trim())
+        if (!low.is_empty()) { let _ = seen.insert(low) }
+    }
+    for rct in remote {
+        let low = std.text.ascii_lower_str(rct.name.trim())
+        if (!low.is_empty() && seen.contains(low)) { continue }
+        if (!low.is_empty()) { let _ = seen.insert(low) }
+        out.push(rct.clone())
+    }
+    out
+}
+
 pub fn parse_sb_bridge_event(raw_json: str) -> Option<SbBridgeEvent> {
     let bytes = std.bytes.of_str(raw_json)
     let cur = std.json.Cursor.new(bytes.view_of())
@@ -278,6 +521,10 @@ pub struct SbBridgeSession {
     pub server_name: str = ""
     pub server_version: str = ""
     pub cached_actions: Vec<SbRemoteAction> = []
+    pub cached_globals: Map<str, str> = Map.new()
+    pub cached_session_globals: Map<str, str> = Map.new()
+    pub cached_commands: Vec<SbCommandInfo> = []
+    pub cached_code_triggers: Vec<SbCodeTriggerInfo> = []
     pub pending_requests: Map<str, str> = Map.new() // req_id -> req_type
     pub last_error: str = ""
 }
@@ -314,6 +561,25 @@ pub fn SbBridgeSession.prepare_get_actions(mut s: SbBridgeSession) -> (str, str)
     (rid.clone(), build_sb_get_actions_req(rid))
 }
 
+pub fn SbBridgeSession.prepare_get_globals(mut s: SbBridgeSession, persisted: bool) -> (str, str) {
+    let rid = s.next_id()
+    let tag = if (persisted) { "GetGlobals:p" } else { "GetGlobals:s" }
+    s.pending_requests.insert(rid.clone(), tag)
+    (rid.clone(), build_sb_get_globals_req(rid, persisted))
+}
+
+pub fn SbBridgeSession.prepare_get_commands(mut s: SbBridgeSession) -> (str, str) {
+    let rid = s.next_id()
+    s.pending_requests.insert(rid.clone(), "GetCommands")
+    (rid.clone(), build_sb_get_commands_req(rid))
+}
+
+pub fn SbBridgeSession.prepare_get_code_triggers(mut s: SbBridgeSession) -> (str, str) {
+    let rid = s.next_id()
+    s.pending_requests.insert(rid.clone(), "GetCodeTriggers")
+    (rid.clone(), build_sb_get_code_triggers_req(rid))
+}
+
 pub fn SbBridgeSession.prepare_do_action(mut s: SbBridgeSession, target: str, args: Map<str, str>) -> (str, str) {
     let rid = s.next_id()
     s.pending_requests.insert(rid.clone(), "DoAction")
@@ -340,6 +606,14 @@ pub fn SbBridgeSession.handle_incoming(mut s: SbBridgeSession, raw_json: str) ->
                 }
             } else if (req_type == "GetActions" && resp.ok) {
                 s.cached_actions = parse_sb_remote_actions(resp.raw_json)
+            } else if (req_type == "GetGlobals:p" && resp.ok) {
+                s.cached_globals = parse_sb_remote_globals(resp.raw_json)
+            } else if (req_type == "GetGlobals:s" && resp.ok) {
+                s.cached_session_globals = parse_sb_remote_globals(resp.raw_json)
+            } else if (req_type == "GetCommands" && resp.ok) {
+                s.cached_commands = parse_sb_remote_commands(resp.raw_json)
+            } else if (req_type == "GetCodeTriggers" && resp.ok) {
+                s.cached_code_triggers = parse_sb_remote_code_triggers(resp.raw_json)
             }
             return .Response(resp)
         }
@@ -352,17 +626,40 @@ pub fn SbBridgeSession.handle_incoming(mut s: SbBridgeSession, raw_json: str) ->
 pub enum SbBridgeCommand {
     DoAction { target: str, args: Map<str, str> }
     RefreshActions
+    RefreshGlobals { persisted: bool }
+    RefreshCommands
+    RefreshCodeTriggers
     ExecuteCodeTrigger { trigger_name: str, args: Map<str, str> }
     Disconnect
 }
 
-// Live outbound Streamer.bot WebSocket bridge runner using http.WsConn.
-pub fn run_sb_bridge_once(
+@derive(Eq, Show)
+pub struct SbBridgeCacheSnapshot {
+    pub actions: Vec<SbRemoteAction> = []
+    pub globals: Map<str, str> = Map.new()
+    pub session_globals: Map<str, str> = Map.new()
+    pub commands: Vec<SbCommandInfo> = []
+    pub code_triggers: Vec<SbCodeTriggerInfo> = []
+}
+
+fn snapshot_bridge_caches(sess: SbBridgeSession) -> SbBridgeCacheSnapshot {
+    SbBridgeCacheSnapshot {
+        actions: sess.cached_actions.clone()
+        globals: sess.cached_globals.clone()
+        session_globals: sess.cached_session_globals.clone()
+        commands: sess.cached_commands.clone()
+        code_triggers: sess.cached_code_triggers.clone()
+    }
+}
+
+// Live outbound Streamer.bot WebSocket bridge runner using http.WsConn (proxy-capable).
+pub fn run_sb_bridge_once_with_cache(
     cfg: SbBridgeConfig,
     stop_flag: std.sync.Atomic<bool>,
     cmd_rx: std.sync.Channel<SbBridgeCommand>,
     on_status: (SbBridgeState, str) -> (),
     on_event: SbBridgeEvent -> (),
+    on_cache: SbBridgeCacheSnapshot -> (),
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let url = build_sb_bridge_url(cfg)
     on_status(.Connecting, "Connecting to Streamer.bot at ${url}...")
@@ -426,11 +723,21 @@ pub fn run_sb_bridge_once(
         }
     }
 
-    // 2. RefreshActions + optional Subscribe
+    // 2. Warm caches (GetActions, GetGlobals, GetCommands, GetCodeTriggers) + Subscribe when forwarding or proxying
     let dl_init = http.read_deadline(std.sys.Clock.now(), 2000u64)
     let (_, ga_frame) = sess.prepare_get_actions()
     ws.send_text(ga_frame, dl_init) catch { _ => () }
-    if (cfg.forward_events) {
+    if (cfg.proxy_unmatched) {
+        let (_, ggp_frame) = sess.prepare_get_globals(true)
+        ws.send_text(ggp_frame, dl_init) catch { _ => () }
+        let (_, ggs_frame) = sess.prepare_get_globals(false)
+        ws.send_text(ggs_frame, dl_init) catch { _ => () }
+        let (_, gc_frame) = sess.prepare_get_commands()
+        ws.send_text(gc_frame, dl_init) catch { _ => () }
+        let (_, gct_frame) = sess.prepare_get_code_triggers()
+        ws.send_text(gct_frame, dl_init) catch { _ => () }
+    }
+    if (cfg.forward_events || cfg.proxy_unmatched) {
         let sub_id = sess.next_id()
         ws.send_text(build_sb_subscribe_all_req(sub_id), dl_init) catch { _ => () }
     }
@@ -450,6 +757,18 @@ pub fn run_sb_bridge_once(
                         }
                         .RefreshActions => {
                             let (_, frame) = sess.prepare_get_actions()
+                            ws.send_text(frame, dl) catch { _ => () }
+                        }
+                        .RefreshGlobals { persisted } => {
+                            let (_, frame) = sess.prepare_get_globals(persisted)
+                            ws.send_text(frame, dl) catch { _ => () }
+                        }
+                        .RefreshCommands => {
+                            let (_, frame) = sess.prepare_get_commands()
+                            ws.send_text(frame, dl) catch { _ => () }
+                        }
+                        .RefreshCodeTriggers => {
+                            let (_, frame) = sess.prepare_get_code_triggers()
                             ws.send_text(frame, dl) catch { _ => () }
                         }
                         .ExecuteCodeTrigger { trigger_name, args } => {
@@ -482,8 +801,10 @@ pub fn run_sb_bridge_once(
         if (ev_opt is .Some(ev)) {
             match (ev) {
                 .Message(.Text(txt)) => {
-                    if (sess.handle_incoming(txt) is .Event(bev)) {
-                        on_event(bev)
+                    match (sess.handle_incoming(txt)) {
+                        .Event(bev) => on_event(bev)
+                        .Response(_) => on_cache(snapshot_bridge_caches(sess))
+                        _ => ()
                     }
                 }
                 .Closed(_) => {
@@ -500,6 +821,16 @@ pub fn run_sb_bridge_once(
     http.WsConn.close(move ws, http.WsClose.normal(), 1000u64)
     on_status(.Disconnected, "Streamer.bot bridge stopped")
     true
+}
+
+pub fn run_sb_bridge_once(
+    cfg: SbBridgeConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    cmd_rx: std.sync.Channel<SbBridgeCommand>,
+    on_status: (SbBridgeState, str) -> (),
+    on_event: SbBridgeEvent -> (),
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    run_sb_bridge_once_with_cache(cfg, stop_flag, cmd_rx, on_status, on_event) { _ => () }
 }
 
 test "outbound streamerbot bridge handles handshake auth, GetActions cache, DoAction, and event decode" {
@@ -537,7 +868,49 @@ test "outbound streamerbot bridge handles handshake auth, GetActions cache, DoAc
     match (sess.handle_incoming(ev_json)) {
         .Event(bev) => {
             assert bev.source == "Twitch" && bev.event_type == "ChatMessage" && bev.data_json.contains("Alice")
+            assert !is_sb_custom_event(bev)
         }
         _ => assert false
     }
+}
+
+test "streamerbot bridge self-loop protection, cache merges, and custom event relay" {
+    let lo_cfg = SbBridgeConfig { host: "127.0.0.1", port: 8080, endpoint: "/" }
+    assert check_sb_bridge_self_loop(lo_cfg, true, "0.0.0.0", 8080) is .Err(_)
+    assert check_sb_bridge_self_loop(SbBridgeConfig { host: "localhost", port: 8080 }, true, "[::1]", 8080) is .Err(_)
+    assert check_sb_bridge_self_loop(lo_cfg, false, "127.0.0.1", 8080) is .Ok(_)
+    assert check_sb_bridge_self_loop(SbBridgeConfig { host: "127.0.0.1", port: 8081 }, true, "127.0.0.1", 8080) is .Ok(_)
+    assert check_sb_bridge_self_loop(SbBridgeConfig { host: "192.168.1.50", port: 8080 }, true, "127.0.0.1", 8080) is .Ok(_)
+
+    // Merge actions: local wins on case-insensitive ID
+    let merged_a = merge_sb_actions(
+        [("A1", "Local Name", true)],
+        [SbRemoteAction { id: "a1", name: "Remote Name", enabled: false }, SbRemoteAction { id: "a2", name: "Remote Only", enabled: true }],
+    )
+    assert merged_a.len() == 2u64
+    assert merged_a[0].1 == "Local Name" && merged_a[1].0 == "a2"
+
+    // Merge globals: local wins on key
+    let lg: Map<str, str> = Map.new()
+    lg.insert("shared", "local_v")
+    let rg: Map<str, str> = Map.new()
+    rg.insert("shared", "remote_v")
+    rg.insert("only_remote", "rv2")
+    let merged_g = merge_sb_globals(lg, rg)
+    assert merged_g.lookup("shared") == .Some("local_v")
+    assert merged_g.lookup("only_remote") == .Some("rv2")
+
+    // Parse remote globals / commands / code triggers
+    let gs = parse_sb_remote_globals("{\"variables\":{\"score\":{\"value\":\"42\"},\"tag\":\"ok\"}}")
+    assert gs.lookup("score") == .Some("42") && gs.lookup("tag") == .Some("ok")
+    let cmds = parse_sb_remote_commands("{\"commands\":[{\"id\":\"c2\",\"name\":\"!ping\",\"enabled\":true,\"commands\":[\"!ping\"],\"sources\":1}]}")
+    assert cmds.len() == 1u64 && cmds[0].id == "c2"
+    let cts = parse_sb_remote_code_triggers("{\"triggers\":[{\"name\":\"T1\",\"eventName\":\"ev1\",\"category\":\"Custom\"}]}")
+    assert cts.len() == 1u64 && cts[0].event_name == "ev1"
+
+    // Custom event verbatim relay predicate & envelope
+    let cev = SbBridgeEvent { source: "General", event_type: "Custom", timestamp: "2027-01-01T00:00:00Z", data_json: "{\"eventName\":\"TikFinity\",\"payload\":123}" }
+    assert is_sb_custom_event(cev)
+    let env = build_sb_raw_event_envelope(cev)
+    assert env.contains("\"source\":\"General\"") && env.contains("\"type\":\"Custom\"") && env.contains("\"payload\":123")
 }

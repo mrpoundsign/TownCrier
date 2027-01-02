@@ -29,6 +29,16 @@ pub enum EventSubFrame {
 }
 
 pub fn parse_eventsub_envelope(raw_json: str, fallback_channel: str) -> EventSubFrame {
+    let gift_tracker = CommunityGiftTracker.new()
+    parse_eventsub_envelope_with_tracker(raw_json, fallback_channel, mut gift_tracker, 0)
+}
+
+pub fn parse_eventsub_envelope_with_tracker(
+    raw_json: str,
+    fallback_channel: str,
+    mut gift_tracker: CommunityGiftTracker,
+    now_ms: i64,
+) -> EventSubFrame {
     let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
     let msg_type = cur.field("metadata").field("message_type").as_str() catch { _ => return .Ignored }
     if (msg_type == "session_keepalive") {
@@ -232,18 +242,87 @@ pub fn parse_eventsub_envelope(raw_json: str, fallback_channel: str) -> EventSub
         })
     }
     if (sub_type == "channel.chat.notification") {
-        let notice = ev_c.field("notice_type").as_str() catch { _ => "" }
-        let uid = ev_c.field("chatter_user_id").as_str() catch { _ => "" }
-        let login = ev_c.field("chatter_user_login").as_str() catch { _ => "" }
-        let name = ev_c.field("chatter_user_name").as_str() catch { _ => login.clone() }
+        let raw_notice = std.text.ascii_lower_str((ev_c.field("notice_type").as_str() catch { _ => "" }).trim())
+        let notice = if (raw_notice.starts_with("shared_chat_")) {
+            raw_notice[12..raw_notice.len()].clone()
+        } else {
+            raw_notice
+        }
+        let raw_ch = normalize_twitch_channel(ev_c.field("broadcaster_user_login").as_str() catch { _ => "" })
+        let ch = if (!raw_ch.is_empty()) { raw_ch } else { normalize_twitch_channel(fallback_channel) }
+        let is_anon = ev_c.field("chatter_is_anonymous").as_bool() catch { _ => false }
+        let uid = (ev_c.field("chatter_user_id").as_str() catch { _ => "" }).trim()
+        let login = std.text.ascii_lower_str((ev_c.field("chatter_user_login").as_str() catch { _ => "" }).trim())
+        let name = (ev_c.field("chatter_user_name").as_str() catch { _ => "" }).trim()
+        if (name.is_empty()) { name = login.clone() }
         let msg_txt = ev_c.field("message").field("text").as_str() catch { _ => "" }
         let sys_txt = ev_c.field("system_message").as_str() catch { _ => "" }
         let body = if (!msg_txt.trim().is_empty()) { msg_txt.trim() } else { sys_txt.trim() }
+        let count: i64 = 0
+        let recipient = ""
         let kind: tc_chat.EventKind = if (notice == "sub") {
             .Sub
         } else if (notice == "resub") {
             .Resub
-        } else if (notice == "sub_gift" || notice == "community_sub_gift") {
+        } else if (notice == "sub_gift") {
+            count = 1
+            let sg_opt: Option<std.json.Cursor> = ev_c.opt_field("sub_gift") catch { _ => .None }
+            let community_gift_id = ""
+            let recip_id = ""
+            let recip_login = ""
+            let recip_display = ""
+            if (sg_opt is .Some(sg)) {
+                community_gift_id = (sg.field("community_gift_id").as_str() catch { _ => "" }).trim()
+                recip_id = (sg.field("recipient_user_id").as_str() catch { _ => "" }).trim()
+                recip_login = std.text.ascii_lower_str((sg.field("recipient_user_login").as_str() catch { _ => "" }).trim())
+                recip_display = (sg.field("recipient_user_name").as_str() catch { _ => "" }).trim()
+                if (recip_display.is_empty()) { recip_display = recip_login.clone() }
+                if (recip_login.is_empty()) { recip_login = std.text.ascii_lower_str(recip_display.clone()) }
+            }
+            let gifter_key = gift_tracker_key(uid, login, is_anon)
+            let is_community_gift = !community_gift_id.is_empty()
+            if (is_community_gift) {
+                let _ = gift_tracker.consume(ch, community_gift_id, gifter_key, now_ms)
+            } else {
+                is_community_gift = gift_tracker.consume(ch, "", gifter_key, now_ms)
+            }
+            if (is_community_gift) {
+                let gifter_display = if (!name.is_empty()) { name.clone() } else { login.clone() }
+                recipient = gifter_display.clone()
+                if (!recip_login.is_empty()) {
+                    uid = recip_id
+                    login = recip_login
+                    name = recip_display
+                }
+                body = if (!gifter_display.is_empty()) {
+                    "Received a gift subscription from ${gifter_display}"
+                } else {
+                    "Received a gift subscription"
+                }
+                .GiftRedemption
+            } else {
+                recipient = recip_display.clone()
+                if (!recipient.is_empty()) {
+                    body = "gifted a subscription to ${recipient}"
+                }
+                .GiftSub
+            }
+        } else if (notice == "community_sub_gift") {
+            count = 1
+            let csg_opt: Option<std.json.Cursor> = ev_c.opt_field("community_sub_gift") catch { _ => .None }
+            let community_gift_id = ""
+            if (csg_opt is .Some(csg)) {
+                community_gift_id = (csg.field("id").as_str() catch { _ => "" }).trim()
+                let total = (csg.field("total").as_u64() catch { _ => 0u64 }).to_i64()
+                if (total > 0) { count = total }
+            }
+            let gifter_key = gift_tracker_key(uid, login, is_anon)
+            gift_tracker.record(ch, community_gift_id, gifter_key, count, now_ms)
+            body = if (count == 1) {
+                "gifted 1 community subscription!"
+            } else {
+                "gifted ${count} community subscriptions!"
+            }
             .GiftSub
         } else if (notice == "raid") {
             .Raid
@@ -259,6 +338,7 @@ pub fn parse_eventsub_envelope(raw_json: str, fallback_channel: str) -> EventSub
         return .Notification(tc_chat.Event {
             id: msg_id, platform: "twitch", kind: kind
             user_id: uid, user_name: login, display_name: name, text: body
+            count: count, recipient: recipient
         })
     }
     .Ignored
@@ -335,6 +415,7 @@ fn run_eventsub_session_once(
     let extra_hdrs: Vec<(str, str)> = [("User-Agent", "TownCrier-Blood/1.0")]
 
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
+        let gift_tracker = CommunityGiftTracker.new()
         let ws = http.WsConn.connect(dial_url, extra_hdrs.view_of(), .None, dial_cfg) catch {
             err => {
                 on_status(false, "EventSub connect failed: ${err}")
@@ -389,7 +470,8 @@ fn run_eventsub_session_once(
                 .Message(msg) => {
                     last_frame_ns = std.sys.Clock.now()
                     if (msg is .Text(raw)) {
-                        match (parse_eventsub_envelope(raw, ch)) {
+                        let ev_now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+                        match (parse_eventsub_envelope_with_tracker(raw, ch, mut gift_tracker, ev_now_ms)) {
                             .Welcome { session_id, keepalive_sec } => {
                                 welcomed = true
                                 keepalive_ms = (keepalive_sec + 15).to_u64() * 1000u64
@@ -586,7 +668,7 @@ test "twitch eventsub subscription creation works offline via http.Client.Stub" 
         assert http.ClientStubCtrl.open_body_count() == 0u64
     }
 
-    let fail_cfg = http.ClientStubConfig {
+        let fail_cfg = http.ClientStubConfig {
         routes: [
             http.StubRoute.ok(.Post, .Url { url: "${TWITCH_HELIX_BASE}/eventsub/subscriptions" }, 403u16, ok_hdrs, std.bytes.of_str("{\"error\":\"Forbidden\"}"))
         ]
@@ -595,4 +677,41 @@ test "twitch eventsub subscription creation works offline via http.Client.Stub" 
         assert !create_eventsub_sub("cid1", "tok1", "sess-1", "channel.follow", "2", "{}")
         assert http.ClientStubCtrl.open_body_count() == 0u64
     }
+}
+
+test "twitch eventsub consolidates community_sub_gift recipients and preserves standalone sub_gift" {
+    let tr = CommunityGiftTracker.new()
+
+    // 1. Summary community_sub_gift of 2
+    let summary = "{\"metadata\":{\"message_id\":\"cg-sum\",\"message_type\":\"notification\"},\"payload\":{\"subscription\":{\"type\":\"channel.chat.notification\"},\"event\":{\"broadcaster_user_login\":\"MyChannel\",\"chatter_user_id\":\"g1\",\"chatter_user_login\":\"gifterone\",\"chatter_user_name\":\"GifterOne\",\"notice_type\":\"community_sub_gift\",\"community_sub_gift\":{\"id\":\"comm-123\",\"total\":2,\"sub_tier\":\"1000\"}}}}"
+    let .Notification(esum) = parse_eventsub_envelope_with_tracker(summary, "mychannel", mut tr, 1000) else { assert false; return }
+    assert esum.kind == .GiftSub && esum.count == 2 && esum.display_name == "GifterOne"
+    assert esum.text == "gifted 2 community subscriptions!"
+
+    // 2. First recipient WITH community_gift_id -> GiftRedemption (user=recipient, recipient=gifter)
+    let r1 = "{\"metadata\":{\"message_id\":\"cg-r1\",\"message_type\":\"notification\"},\"payload\":{\"subscription\":{\"type\":\"channel.chat.notification\"},\"event\":{\"broadcaster_user_login\":\"mychannel\",\"chatter_user_id\":\"g1\",\"chatter_user_login\":\"gifterone\",\"chatter_user_name\":\"GifterOne\",\"notice_type\":\"sub_gift\",\"sub_gift\":{\"community_gift_id\":\"comm-123\",\"recipient_user_id\":\"r1\",\"recipient_user_login\":\"luckyone\",\"recipient_user_name\":\"LuckyOne\",\"sub_tier\":\"1000\"}}}}"
+    let .Notification(er1) = parse_eventsub_envelope_with_tracker(r1, "mychannel", mut tr, 1500) else { assert false; return }
+    assert er1.kind == .GiftRedemption
+    assert er1.user_id == "r1" && er1.user_name == "luckyone" && er1.display_name == "LuckyOne"
+    assert er1.recipient == "GifterOne" && er1.count == 1
+    assert er1.text == "Received a gift subscription from GifterOne"
+
+    // 3. Second recipient WITHOUT community_gift_id -> burst fallback matches -> GiftRedemption
+    let r2 = "{\"metadata\":{\"message_id\":\"cg-r2\",\"message_type\":\"notification\"},\"payload\":{\"subscription\":{\"type\":\"channel.chat.notification\"},\"event\":{\"broadcaster_user_login\":\"mychannel\",\"chatter_user_id\":\"g1\",\"chatter_user_login\":\"gifterone\",\"chatter_user_name\":\"GifterOne\",\"notice_type\":\"shared_chat_sub_gift\",\"sub_gift\":{\"recipient_user_id\":\"r2\",\"recipient_user_login\":\"luckytwo\",\"recipient_user_name\":\"LuckyTwo\",\"sub_tier\":\"1000\"}}}}"
+    let .Notification(er2) = parse_eventsub_envelope_with_tracker(r2, "mychannel", mut tr, 2000) else { assert false; return }
+    assert er2.kind == .GiftRedemption
+    assert er2.user_id == "r2" && er2.user_name == "luckytwo" && er2.display_name == "LuckyTwo"
+    assert er2.recipient == "GifterOne"
+
+    // 4. Standalone single sub_gift AFTER burst exhausted -> stays GiftSub
+    let solo = "{\"metadata\":{\"message_id\":\"sg-solo\",\"message_type\":\"notification\"},\"payload\":{\"subscription\":{\"type\":\"channel.chat.notification\"},\"event\":{\"broadcaster_user_login\":\"mychannel\",\"chatter_user_id\":\"g1\",\"chatter_user_login\":\"gifterone\",\"chatter_user_name\":\"GifterOne\",\"notice_type\":\"sub_gift\",\"sub_gift\":{\"recipient_user_id\":\"r3\",\"recipient_user_login\":\"solo_rec\",\"recipient_user_name\":\"SoloRec\",\"sub_tier\":\"1000\"}}}}"
+    let .Notification(esolo) = parse_eventsub_envelope_with_tracker(solo, "mychannel", mut tr, 2500) else { assert false; return }
+    assert esolo.kind == .GiftSub && esolo.count == 1
+    assert esolo.display_name == "GifterOne" && esolo.recipient == "SoloRec"
+    assert esolo.text == "gifted a subscription to SoloRec"
+
+    // 5. sub_gift carrying community_gift_id without prior summary still emits GiftRedemption
+    let orphan = "{\"metadata\":{\"message_id\":\"cg-orphan\",\"message_type\":\"notification\"},\"payload\":{\"subscription\":{\"type\":\"channel.chat.notification\"},\"event\":{\"broadcaster_user_login\":\"mychannel\",\"chatter_user_id\":\"g2\",\"chatter_user_login\":\"bob\",\"chatter_user_name\":\"Bob\",\"notice_type\":\"sub_gift\",\"sub_gift\":{\"community_gift_id\":\"comm-999\",\"recipient_user_id\":\"r4\",\"recipient_user_login\":\"alice\",\"recipient_user_name\":\"Alice\"}}}}"
+    let .Notification(eorp) = parse_eventsub_envelope_with_tracker(orphan, "mychannel", mut tr, 3000) else { assert false; return }
+    assert eorp.kind == .GiftRedemption && eorp.user_name == "alice" && eorp.recipient == "Bob"
 }

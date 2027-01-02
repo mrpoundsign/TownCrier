@@ -167,6 +167,49 @@ pub struct SbWsSession {
     pub commands: Vec<SbCommandInfo> = []
     pub code_triggers: Vec<SbCodeTriggerInfo> = []
     pub active_viewers: Vec<SbActiveViewer> = []
+    // Proxy-unmatched state (local wins; unmatched requests forwarded to connected outbound SB bridge)
+    pub proxy_enabled: bool = false
+    pub remote_actions: Vec<SbRemoteAction> = []
+    pub remote_globals: Map<str, str> = Map.new()
+    pub remote_session_globals: Map<str, str> = Map.new()
+    pub remote_commands: Vec<SbCommandInfo> = []
+    pub remote_code_triggers: Vec<SbCodeTriggerInfo> = []
+    pub proxied_actions: Vec<SbDoActionCall> = []
+    pub proxied_code_triggers: Vec<SbCodeTriggerCall> = []
+    pub local_action_errors: Map<str, str> = Map.new()
+}
+
+/// Finds a matching local action (exact ID, case-insensitive name, or ID-as-name fallback).
+pub fn SbWsSession.find_local_action(sess: SbWsSession, action_id: str, action_name: str) -> Option<str> {
+    let cid = action_id.trim()
+    let cname = action_name.trim()
+    if (!cid.is_empty()) {
+        for (aid, _, _) in sess.actions {
+            if (aid == cid) { return .Some(aid.clone()) }
+        }
+    }
+    if (!cname.is_empty()) {
+        for (aid, nm, _) in sess.actions {
+            if (std.text.eq_ignore_ascii_case(nm, cname)) { return .Some(aid.clone()) }
+        }
+    }
+    if (!cid.is_empty()) {
+        for (aid, nm, _) in sess.actions {
+            if (std.text.eq_ignore_ascii_case(nm, cid)) { return .Some(aid.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn SbWsSession.has_local_code_trigger(sess: SbWsSession, trigger_name: str) -> bool {
+    let clean = trigger_name.trim()
+    if (clean.is_empty()) { return false }
+    for ct in sess.code_triggers {
+        if (std.text.eq_ignore_ascii_case(ct.name.trim(), clean) || std.text.eq_ignore_ascii_case(ct.event_name.trim(), clean)) {
+            return true
+        }
+    }
+    false
 }
 
 fn json_str_sb(cur: std.json.Cursor, k: str) -> str {
@@ -409,16 +452,21 @@ pub fn SbWsSession.handle_message(mut sess: SbWsSession, raw_json: str) -> str {
         return "{\"id\":${jquote(id)},\"status\":\"ok\",\"events\":${sess.snapshot_subs_json()}}"
     }
     if (req == "GetActions") {
+        let merged = if (sess.proxy_enabled) {
+            merge_sb_actions(sess.actions.view_of(), sess.remote_actions.view_of())
+        } else {
+            sess.actions.clone()
+        }
         let b = std.bytes.Bytes.new()
         b.push_byte('[')
-        for i in 0..sess.actions.len() {
+        for i in 0..merged.len() {
             if (i > 0u64) { b.push_byte(',') }
-            let (aid, nm, en) = sess.actions[i]
+            let (aid, nm, en) = merged[i]
             b.push_str("{\"id\":${jquote(aid)},\"name\":${jquote(nm)},\"enabled\":${jbool(en)},\"group\":\"\",\"subaction_count\":0,\"trigger_count\":0}")
         }
         b.push_byte(']')
         let arr_s = b.to_str() ?? "[]"
-        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${sess.actions.len()},\"actions\":${arr_s}}"
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${merged.len()},\"actions\":${arr_s}}"
     }
     if (req == "DoAction") {
         let aid = try { cur.field("action")?.field("id")?.as_str()? } catch { _ => "" }
@@ -432,6 +480,26 @@ pub fn SbWsSession.handle_message(mut sess: SbWsSession, raw_json: str) -> str {
         }
         let args_cur: Option<std.json.Cursor> = try { .Some(cur.field("args")?) } catch { _ => .None }
         let parsed_args = parse_flat_args_object(args_cur)
+        if (sess.find_local_action(aid, aname) is .Some(local_id)) {
+            if (sess.local_action_errors.lookup(local_id.clone()) is .Some(lerr)) {
+                return "{\"id\":${jquote(id)},\"status\":\"error\",\"error\":${jquote(lerr)}}"
+            }
+            sess.dispatched_actions.push(local_id.clone())
+            sess.dispatched_action_calls.push(SbDoActionCall {
+                action_id: local_id
+                action_name: aname.trim()
+                args: parsed_args
+            })
+            return "{\"id\":${jquote(id)},\"status\":\"ok\"}"
+        }
+        if (sess.proxy_enabled) {
+            sess.proxied_actions.push(SbDoActionCall {
+                action_id: aid.trim()
+                action_name: aname.trim()
+                args: parsed_args
+            })
+            return "{\"id\":${jquote(id)},\"status\":\"ok\"}"
+        }
         sess.dispatched_actions.push(key)
         sess.dispatched_action_calls.push(SbDoActionCall {
             action_id: aid.trim()
@@ -451,7 +519,13 @@ pub fn SbWsSession.handle_message(mut sess: SbWsSession, raw_json: str) -> str {
     }
     if (req == "GetGlobals") {
         let persisted = json_bool_sb(cur, "persisted", true)
-        let src_map = if (persisted) { sess.globals } else { sess.session_globals }
+        let local_map = if (persisted) { sess.globals } else { sess.session_globals }
+        let src_map = if (sess.proxy_enabled) {
+            let remote_map = if (persisted) { sess.remote_globals } else { sess.remote_session_globals }
+            merge_sb_globals(local_map, remote_map)
+        } else {
+            local_map
+        }
         let b = std.bytes.Bytes.new()
         b.push_byte('{')
         let first = true
@@ -478,6 +552,12 @@ pub fn SbWsSession.handle_message(mut sess: SbWsSession, raw_json: str) -> str {
         if (src_map.lookup(var_name) is .Some(val)) {
             return "{\"id\":${jquote(id)},\"status\":\"ok\",\"variable\":${jquote(var_name)},\"value\":${jquote(val)},\"variables\":{${jquote(var_name)}:{\"name\":${jquote(var_name)},\"value\":${jquote(val)},\"lastWrite\":\"\"}}}"
         }
+        if (sess.proxy_enabled) {
+            let rmap = if (persisted) { sess.remote_globals } else { sess.remote_session_globals }
+            if (rmap.lookup(var_name) is .Some(rval)) {
+                return "{\"id\":${jquote(id)},\"status\":\"ok\",\"variable\":${jquote(var_name)},\"value\":${jquote(rval)},\"variables\":{${jquote(var_name)}:{\"name\":${jquote(var_name)},\"value\":${jquote(rval)},\"lastWrite\":\"\"}}}"
+            }
+        }
         return "{\"id\":${jquote(id)},\"status\":\"error\",\"error\":\"variable not found\"}"
     }
     if (req == "GetUserGlobals" || req == "TwitchGetUserGlobals" || req == "YouTubeGetUserGlobals" || req == "KickGetUserGlobals") {
@@ -502,28 +582,38 @@ pub fn SbWsSession.handle_message(mut sess: SbWsSession, raw_json: str) -> str {
         return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${cnt},\"variables\":${arr_s}}"
     }
     if (req == "GetCommands") {
+        let merged = if (sess.proxy_enabled) {
+            merge_sb_commands(sess.commands.view_of(), sess.remote_commands.view_of())
+        } else {
+            sess.commands.clone()
+        }
         let b = std.bytes.Bytes.new()
         b.push_byte('[')
-        for i in 0..sess.commands.len() {
+        for i in 0..merged.len() {
             if (i > 0u64) { b.push_byte(',') }
-            let cm = sess.commands[i]
+            let cm = merged[i]
             b.push_str("{\"id\":${jquote(cm.id)},\"name\":${jquote(cm.name)},\"enabled\":${jbool(cm.enabled)},\"group\":${jquote(cm.group)},\"commands\":${json_string_array(cm.commands.view_of())},\"caseSensitive\":${jbool(cm.case_sensitive)},\"sources\":${cm.sources}}")
         }
         b.push_byte(']')
         let arr_s = b.to_str() ?? "[]"
-        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${sess.commands.len()},\"commands\":${arr_s}}"
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${merged.len()},\"commands\":${arr_s}}"
     }
     if (req == "GetCodeTriggers") {
+        let merged = if (sess.proxy_enabled) {
+            merge_sb_code_triggers(sess.code_triggers.view_of(), sess.remote_code_triggers.view_of())
+        } else {
+            sess.code_triggers.clone()
+        }
         let b = std.bytes.Bytes.new()
         b.push_byte('[')
-        for i in 0..sess.code_triggers.len() {
+        for i in 0..merged.len() {
             if (i > 0u64) { b.push_byte(',') }
-            let ct = sess.code_triggers[i]
+            let ct = merged[i]
             b.push_str("{\"name\":${jquote(ct.name)},\"eventName\":${jquote(ct.event_name)},\"category\":${jquote(ct.category)}}")
         }
         b.push_byte(']')
         let arr_s = b.to_str() ?? "[]"
-        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${sess.code_triggers.len()},\"triggers\":${arr_s}}"
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${merged.len()},\"triggers\":${arr_s}}"
     }
     if (req == "ExecuteCodeTrigger") {
         let tname = json_str_sb(cur, "triggerName").trim()
@@ -533,9 +623,17 @@ pub fn SbWsSession.handle_message(mut sess: SbWsSession, raw_json: str) -> str {
             return "{\"id\":${jquote(id)},\"status\":\"error\",\"error\":\"missing triggerName\"}"
         }
         let args_cur: Option<std.json.Cursor> = try { .Some(cur.field("args")?) } catch { _ => .None }
+        let parsed_args = parse_flat_args_object(args_cur)
+        if (!sess.has_local_code_trigger(tname) && sess.proxy_enabled) {
+            sess.proxied_code_triggers.push(SbCodeTriggerCall {
+                trigger_name: tname
+                args: parsed_args
+            })
+            return "{\"id\":${jquote(id)},\"status\":\"ok\"}"
+        }
         sess.dispatched_code_triggers.push(SbCodeTriggerCall {
             trigger_name: tname
-            args: parse_flat_args_object(args_cur)
+            args: parsed_args
         })
         return "{\"id\":${jquote(id)},\"status\":\"ok\"}"
     }
@@ -767,4 +865,53 @@ test "streamerbot ws server handles auth, subscribe filtering, actions/args, bro
     assert src == "Twitch" && et == "Cheer" && env.contains("\"bits\":500")
     let .Some((osrc, oet, oenv)) = build_sb_obs_event_envelope("CurrentProgramSceneChanged", "{\"sceneName\":\"Gaming\"}", "2026-12-27T18:00:00Z") else { assert false; return }
     assert osrc == "Obs" && oet == "SceneChanged" && oenv.contains("\"Gaming\"")
+}
+
+test "streamerbot ws proxy merges local-wins and routes unmatched without swallowing local errors" {
+    let sess = SbWsSession {
+        proxy_enabled: true
+        actions: [("a1", "LocalShoutout", true)]
+        remote_actions: [
+            SbRemoteAction { id: "a1", name: "RemoteShadow", enabled: true }
+            SbRemoteAction { id: "r9", name: "RemotePlay", enabled: true }
+        ]
+        commands: [SbCommandInfo { id: "c1", name: "LocalCmd", commands: ["!loc"] }]
+        remote_commands: [
+            SbCommandInfo { id: "c1", name: "ShadowCmd", commands: ["!sh"] }
+            SbCommandInfo { id: "c2", name: "RemoteCmd", commands: ["!rem"] }
+        ]
+        code_triggers: [SbCodeTriggerInfo { name: "LocalTrig", event_name: "local_ev" }]
+        remote_code_triggers: [SbCodeTriggerInfo { name: "RemoteTrig", event_name: "remote_ev" }]
+    }
+    sess.globals.insert("g_shared", "local_val")
+    sess.remote_globals.insert("g_shared", "remote_val")
+    sess.remote_globals.insert("g_remote", "rv")
+    sess.local_action_errors.insert("a1", "local boom")
+
+    let ga = sess.handle_message("{\"request\":\"GetActions\",\"id\":\"p1\"}")
+    assert ga.contains("\"count\":2") && ga.contains("LocalShoutout") && !ga.contains("RemoteShadow") && ga.contains("RemotePlay")
+    let gg = sess.handle_message("{\"request\":\"GetGlobals\",\"id\":\"p2\",\"persisted\":true}")
+    assert gg.contains("local_val") && !gg.contains("remote_val") && gg.contains("g_remote")
+    assert sess.handle_message("{\"request\":\"GetGlobal\",\"id\":\"p3\",\"variable\":\"g_remote\"}").contains("\"value\":\"rv\"")
+    let gc = sess.handle_message("{\"request\":\"GetCommands\",\"id\":\"p4\"}")
+    assert gc.contains("\"count\":2") && gc.contains("LocalCmd") && !gc.contains("ShadowCmd") && gc.contains("RemoteCmd")
+    let gct = sess.handle_message("{\"request\":\"GetCodeTriggers\",\"id\":\"p5\"}")
+    assert gct.contains("\"count\":2") && gct.contains("LocalTrig") && gct.contains("RemoteTrig")
+
+    // Local error is NOT swallowed or proxied!
+    let local_err = sess.handle_message(build_sb_do_action_req("p6", "a1", "LocalShoutout", "{}"))
+    assert local_err.contains("local boom")
+    assert sess.proxied_actions.len() == 0u64
+
+    // Unmatched DoAction proxies upstream
+    let rem_ok = sess.handle_message(build_sb_do_action_req("p7", "r9", "RemotePlay", "{\"x\":\"1\"}"))
+    assert rem_ok.contains("\"ok\"")
+    assert sess.dispatched_actions.len() == 0u64
+    assert sess.proxied_actions.len() == 1u64 && sess.proxied_actions[0].action_id == "r9"
+
+    // Local ExecuteCodeTrigger stays local; unmatched proxies upstream
+    assert sess.handle_message("{\"request\":\"ExecuteCodeTrigger\",\"id\":\"p8\",\"triggerName\":\"local_ev\"}").contains("\"ok\"")
+    assert sess.dispatched_code_triggers.len() == 1u64 && sess.proxied_code_triggers.len() == 0u64
+    assert sess.handle_message("{\"request\":\"ExecuteCodeTrigger\",\"id\":\"p9\",\"triggerName\":\"remote_ev\"}").contains("\"ok\"")
+    assert sess.proxied_code_triggers.len() == 1u64 && sess.proxied_code_triggers[0].trigger_name == "remote_ev"
 }

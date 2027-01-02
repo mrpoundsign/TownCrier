@@ -13,6 +13,8 @@ pub const MAX_BACKUP_CONFIG_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 pub const MAX_BACKUP_DB_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 pub const MAX_BACKUP_ARCHIVE_ENTRIES: u64 = 128u64
 pub const MAX_BACKUP_TOTAL_BYTES: u64 = MAX_BACKUP_DB_BYTES + 2u64 * MAX_BACKUP_CONFIG_BYTES
+pub const CRASH_LOG_FILENAME: str = "towncrier-crash.log"
+pub const CRASH_LOG_PREV_FILENAME: str = "towncrier-crash.prev.log"
 
 @derive(Eq, Show)
 pub struct BackupEntry {
@@ -241,7 +243,7 @@ pub fn parse_backup_archive_bytes_with_limits(
                 let bytes = read_bounded_zip_entry(arch, idx, m.path, max_config_bytes, rem)?
                 total_read += bytes.len()
                 parsed.notes = std.text.from_utf8_lossy(bytes.view_of())
-            } else if (base == "towncrier.log" || lower_path.starts_with("logs/")) {
+            } else if (base == "towncrier.log" || base == CRASH_LOG_FILENAME || lower_path.starts_with("logs/")) {
                 parsed.has_log_file = true
             }
         }
@@ -270,6 +272,28 @@ pub fn build_support_manifest_json(m: SupportManifest) -> str {
     std.json.format_pretty(raw) catch { _ => raw }
 }
 
+/// Maps a crash log filename or path to its Go-compatible support backup ZIP entry path.
+/// Active `towncrier-crash.log` is placed at archive root; previous/rotated crash logs
+/// (e.g. `towncrier-crash.prev.log`) are placed under `logs/<leaf>`.
+pub fn crash_log_zip_entry_name(raw_name: str) -> Option<str> {
+    let base = raw_name.replace("\\", "/")
+    let slash: Option<u64> = .None
+    for i in 0..base.len() {
+        if (base.byte(i) == '/') { slash = .Some(i) }
+    }
+    let leaf = match (slash) {
+        .Some(si) => base[(si + 1u64)..base.len()].trim()
+        .None => base.trim()
+    }
+    if (leaf.is_empty()) {
+        return .None
+    }
+    if (std.text.ascii_lower_str(leaf) == CRASH_LOG_FILENAME) {
+        return .Some(CRASH_LOG_FILENAME)
+    }
+    .Some("logs/${leaf}")
+}
+
 /// Packages config, optional SQLite DB snapshot, optional active + rotated logs,
 /// optional user notes, and `support-manifest.json` into a TownCrier backup ZIP.
 /// Returns `(zip_bytes, included_filenames)`.
@@ -278,6 +302,29 @@ pub fn build_support_backup_zip(
     db_bytes: [u8],
     active_log_bytes: [u8],
     rotated_logs: [BackupEntry],
+    user_notes: str,
+    manifest: SupportManifest,
+) -> (Vec<u8>, Vec<str>) fails { zip.Error } {
+    build_support_backup_zip_with_crash_logs(
+        config_json,
+        db_bytes,
+        active_log_bytes,
+        rotated_logs,
+        [],
+        user_notes,
+        manifest,
+    )?
+}
+
+/// Packages a TownCrier support backup ZIP including optional non-empty crash log files
+/// (`towncrier-crash.log` at archive root; `towncrier-crash.prev.log` and others under `logs/`).
+/// Empty (0-byte) crash log entries are skipped to match Go `internal/backup/archive.go`.
+pub fn build_support_backup_zip_with_crash_logs(
+    config_json: str,
+    db_bytes: [u8],
+    active_log_bytes: [u8],
+    rotated_logs: [BackupEntry],
+    crash_logs: [BackupEntry],
     user_notes: str,
     manifest: SupportManifest,
 ) -> (Vec<u8>, Vec<str>) fails { zip.Error } {
@@ -308,6 +355,12 @@ pub fn build_support_backup_zip(
         let entry_name = "logs/${leaf}"
         let method = if (std.text.ascii_lower_str(leaf).ends_with(".zip")) { zip.Method.Stored } else { zip.Method.Deflated }
         arch.put(entry_name, rl.content.view_of(), method)?
+        included.push(entry_name)
+    }
+    for cl in crash_logs {
+        if (cl.content.len() == 0u64) { continue }
+        let .Some(entry_name) = crash_log_zip_entry_name(cl.name) else { continue }
+        arch.put(entry_name, cl.content.view_of(), .Deflated)?
         included.push(entry_name)
     }
     if (db_bytes.len() > 0u64) {
@@ -484,6 +537,68 @@ test "support backup zip and bounded archive parser enforce limits and duplicate
     // Standalone JSON fallback
     let json_only = parse_backup_archive_bytes(std.bytes.of_str("{\"ok\":true}").view_of())?
     assert json_only.config_bytes.len() == 11u64
+}
+
+test "support backup zip includes non-empty crash logs at Go-compatible paths" {
+    assert crash_log_zip_entry_name("/tmp/towncrier-crash.log") == .Some("towncrier-crash.log")
+    assert crash_log_zip_entry_name("C:\\logs\\towncrier-crash.prev.log") == .Some("logs/towncrier-crash.prev.log")
+    assert crash_log_zip_entry_name("   ") is .None
+
+    let manifest = SupportManifest {
+        app_version: "0.5.0-test"
+        created_at: "2026-12-28T00:00:00Z"
+        os: "linux"
+        arch: "amd64"
+        config_schema_version: 2
+        db_schema_version: 4
+    }
+
+    // 1. Empty (0-byte) crash log must NOT be included.
+    let (_wire_empty, inc_empty) = build_support_backup_zip_with_crash_logs(
+        "{\"version\":2}",
+        [],
+        std.bytes.of_str("main log\n").view_of(),
+        [],
+        [BackupEntry { name: CRASH_LOG_FILENAME, content: [] }],
+        "",
+        manifest,
+    )?
+    assert inc_empty.contains("towncrier.log")
+    assert !inc_empty.contains(CRASH_LOG_FILENAME)
+
+    // 2. Non-empty active and previous crash logs ARE included at expected zip paths.
+    let active_content = "fatal error: active crash\n"
+    let prev_content = "fatal error: previous crash\n"
+    let (wire_full, inc_full) = build_support_backup_zip_with_crash_logs(
+        "{\"version\":2}",
+        [],
+        [],
+        [],
+        [
+            BackupEntry { name: "/var/log/towncrier-crash.log", content: std.bytes.of_str(active_content) }
+            BackupEntry { name: "C:\\Users\\demo\\towncrier-crash.prev.log", content: std.bytes.of_str(prev_content) }
+        ],
+        "",
+        manifest,
+    )?
+    assert inc_full.contains("towncrier-crash.log")
+    assert inc_full.contains("logs/towncrier-crash.prev.log")
+
+    let parsed = parse_backup_archive_bytes(wire_full.view_of())?
+    assert parsed.has_log_file
+    let entries = read_backup_zip(wire_full.view_of())?
+    let saw_active = false
+    let saw_prev = false
+    for e in entries {
+        if (e.name == "towncrier-crash.log") {
+            assert std.text.from_utf8(e.content)? == active_content
+            saw_active = true
+        } else if (e.name == "logs/towncrier-crash.prev.log") {
+            assert std.text.from_utf8(e.content)? == prev_content
+            saw_prev = true
+        }
+    }
+    assert saw_active && saw_prev
 }
 
 test "streamdeck plugin bundle zip contains runnable manifest, plugin, pi, and icon" {

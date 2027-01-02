@@ -1,0 +1,789 @@
+namespace tc_platforms
+
+// TikFinity Desktop local WebSocket inbound mode (pkg/platform/tiktok/tikfinity_inbound.go parity):
+//   - Inbound mode normalization ("direct"/"webcast"/"" vs "tikfinity")
+//   - WS URL validation/normalization (default ws://127.0.0.1:21213/)
+//   - Flexible JSON coercion for numeric/string/bool fields emitted by TikFinity
+//   - Combo-debounced gift tracking (per user:gift:group streak key)
+//   - Full event mapping: chat, gift (top-level + nested gift.*), follow, share, social, like,
+//     subscribe/superfan (sub, resub, gift_sub), and roomuser without requiring a username
+//   - Opt-in debug logging for skipped/empty/unknown frames (payload-free diagnostics)
+
+pub const TIKTOK_INBOUND_DIRECT: str = "direct"
+pub const TIKTOK_INBOUND_TIKFINITY: str = "tikfinity"
+pub const DEFAULT_TIKFINITY_WS_URL: str = "ws://127.0.0.1:21213/"
+
+pub fn normalize_tiktok_inbound_mode(mode: str) -> str {
+    if (std.text.eq_ignore_ascii_case(mode.trim(), TIKTOK_INBOUND_TIKFINITY)) {
+        TIKTOK_INBOUND_TIKFINITY
+    } else {
+        TIKTOK_INBOUND_DIRECT
+    }
+}
+
+pub fn validate_tikfinity_ws_url(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Err("empty TikFinity WebSocket URL")
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    let rest = if (lower.starts_with("ws://")) {
+        trimmed[5..trimmed.len()]
+    } else if (lower.starts_with("wss://")) {
+        trimmed[6..trimmed.len()]
+    } else {
+        return .Err("invalid TikFinity WebSocket URL: must use ws:// or wss:// with a host")
+    }
+    if (rest.is_empty()) {
+        return .Err("invalid TikFinity WebSocket URL: missing host")
+    }
+    let host_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if (b == '/' || b == '?' || b == '#') {
+            host_end = i
+            break
+        }
+        if (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+            return .Err("invalid TikFinity WebSocket URL: whitespace in host")
+        }
+    }
+    let host_part = rest[0..host_end].trim()
+    if (host_part.is_empty() || host_part.starts_with(":")) {
+        return .Err("invalid TikFinity WebSocket URL: missing host")
+    }
+    .Ok(trimmed)
+}
+
+pub fn normalize_tikfinity_ws_url(raw: str) -> str {
+    match (validate_tikfinity_ws_url(raw)) {
+        .Ok(valid) => valid
+        .Err(_) => DEFAULT_TIKFINITY_WS_URL
+    }
+}
+
+// =========================================================================
+// Flexible JSON coercion helpers (TikFinity mixes strings, ints, floats, bools)
+// =========================================================================
+
+fn json_flex_str(cur: std.json.Cursor, key: str) -> str {
+    let fc: std.json.Cursor = cur.field(key) catch { _ => return "" }
+    let s_opt: Option<str> = try { .Some(fc.as_str()?) } catch { _ => .None }
+    if (s_opt is .Some(s)) { return s.trim() }
+    let raw_s = try {
+        let rb = fc.raw()?
+        std.text.from_utf8_slice(rb)?.trim()
+    } catch { _ => "" }
+    if (raw_s == "null" || raw_s.is_empty()) { return "" }
+    raw_s
+}
+
+fn json_flex_i64(cur: std.json.Cursor, key: str) -> i64 {
+    let s = json_flex_str(cur, key)
+    if (s.is_empty()) { return 0 }
+    let i_res: Option<i64> = try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+    if (i_res is .Some(iv)) {
+        return iv
+    }
+    let f_res: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch { _ => .None }
+    if (f_res is .Some(fv)) {
+        return fv.to_i64()
+    }
+    0
+}
+
+fn json_flex_bool(cur: std.json.Cursor, key: str, default_val: bool) -> bool {
+    let fc: std.json.Cursor = cur.field(key) catch { _ => return default_val }
+    let b_opt: Option<bool> = try { .Some(fc.as_bool()?) } catch { _ => .None }
+    if (b_opt is .Some(b)) { return b }
+    let s = std.text.ascii_lower_str(json_flex_str(cur, key))
+    if (s == "true" || s == "1") { return true }
+    if (s == "false" || s == "0") { return false }
+    default_val
+}
+
+fn strip_leading_at(raw: str) -> str {
+    let out = raw.trim()
+    while (out.starts_with("@")) {
+        out = out[1..out.len()].trim()
+    }
+    out
+}
+
+fn extract_tikfinity_user_fields(d: std.json.Cursor) -> (str, str, str) {
+    let user_id = json_flex_str(d, "userId")
+    let unique_id = strip_leading_at(json_flex_str(d, "uniqueId"))
+    let nickname = strip_leading_at(json_flex_str(d, "nickname"))
+    let disp = if (nickname.is_empty()) { unique_id.clone() } else { nickname }
+    let uname = if (unique_id.is_empty()) { disp.clone() } else { unique_id }
+    if (user_id.is_empty()) {
+        if (!uname.is_empty()) {
+            user_id = uname.clone()
+        } else {
+            return ("unknown", "Viewer", "Viewer")
+        }
+    }
+    (user_id, uname, disp)
+}
+
+fn push_unique_role(mut roles: Vec<str>, role: str) {
+    if (!roles.contains(role)) {
+        roles.push(role.clone())
+    }
+}
+
+fn parse_badge_level(text: str) -> i64 {
+    let val: i64 = 0
+    let in_digits = false
+    let zero_b: u8 = '0'
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c >= '0' && c <= '9') {
+            in_digits = true
+            val = val * 10 + (c.to_i64() - zero_b.to_i64())
+        } else if (in_digits) {
+            break
+        }
+    }
+    val
+}
+
+fn is_subscriber_or_superfan_badge(lower: str) -> bool {
+    lower.contains("subscriber") || lower.contains("superfan") || lower.contains("super fan") || lower.contains("sub_")
+}
+
+fn is_fan_club_badge(lower: str) -> bool {
+    lower.contains("fan_club") || lower.contains("fan club") || lower.contains("fansclub") || lower.contains("heart_me") || lower.contains("team")
+}
+
+fn extract_tikfinity_roles(d: std.json.Cursor) -> (Vec<str>, i64) {
+    let roles: Vec<str> = []
+    let fan_lvl: i64 = 0
+    if (json_flex_bool(d, "isModerator", false)) {
+        push_unique_role(mut roles, "mod")
+    }
+    if (json_flex_bool(d, "isSubscriber", false)) {
+        push_unique_role(mut roles, "subscriber")
+    }
+    if (json_flex_i64(d, "topGifterRank") > 0) {
+        push_unique_role(mut roles, "vip")
+    }
+    let team_lvl = json_flex_i64(d, "teamMemberLevel")
+    if (team_lvl > 0) {
+        push_unique_role(mut roles, "fan_club")
+        fan_lvl = team_lvl
+    }
+    let badges_opt: Option<std.json.Cursor> = try { .Some(d.field("userBadges")?) } catch { _ => .None }
+    if (badges_opt is .Some(b_cur)) {
+        let badges = b_cur
+        loop {
+            let el_opt = badges.next_elem() catch { _ => .None }
+            let .Some(el) = el_opt else { break }
+            let bname = json_flex_str(el, "name")
+            let btype = json_flex_str(el, "type")
+            let btext = json_flex_str(el, "text")
+            let lower = std.text.ascii_lower_str("${bname} ${btype} ${btext}")
+            if (lower.contains("moderator") || lower.contains("admin")) {
+                push_unique_role(mut roles, "mod")
+            }
+            if (is_subscriber_or_superfan_badge(lower)) {
+                push_unique_role(mut roles, "subscriber")
+            }
+            if (is_fan_club_badge(lower)) {
+                push_unique_role(mut roles, "fan_club")
+                let parsed_lvl = parse_badge_level("${bname} ${btext}")
+                if (parsed_lvl > fan_lvl) {
+                    fan_lvl = parsed_lvl
+                } else if (fan_lvl == 0) {
+                    fan_lvl = 1
+                }
+            }
+            if (lower.contains("top_gifter") || lower.contains("gifter")) {
+                push_unique_role(mut roles, "vip")
+            }
+        }
+    }
+    (roles, fan_lvl)
+}
+
+fn extract_tikfinity_mentions(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_tok in text.split(" ") {
+        let tok = raw_tok.trim()
+        if (tok.starts_with("@") && tok.len() > 1u64) {
+            let clean = tok[1..tok.len()]
+            let end = clean.len()
+            for i in 0..clean.len() {
+                let c = clean.byte(i)
+                let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+                if (!ok) {
+                    end = i
+                    break
+                }
+            }
+            if (end > 0u64) {
+                let m = clean[0..end].clone()
+                if (!out.contains(m)) { out.push(m) }
+            }
+        }
+    }
+    out
+}
+
+pub fn resolve_tikfinity_channel(configured_user: str, room_owner: str, anchor_unique_id: str) -> str {
+    let cu = strip_leading_at(configured_user)
+    if (!cu.is_empty()) { return cu }
+    let ro = strip_leading_at(room_owner)
+    if (!ro.is_empty()) { return ro }
+    let au = strip_leading_at(anchor_unique_id)
+    if (!au.is_empty()) { return au }
+    TIKTOK_INBOUND_TIKFINITY
+}
+
+fn make_tikfinity_id(prefix: str, raw_msg_id: str, user_id: str) -> str {
+    let m = raw_msg_id.trim()
+    if (!m.is_empty()) { return "${prefix}${m}" }
+    let u = user_id.trim()
+    if (!u.is_empty()) { return "${prefix}${u}" }
+    "${prefix}anon"
+}
+
+// =========================================================================
+// Combo-debounced gift tracker (streak key: user:gift:group)
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct PendingTikFinityGift {
+    pub ev: tc_chat.Event
+    pub repeat_count: i64 = 1
+    pub last_update_ms: i64 = 0
+}
+
+pub struct TikFinityGiftDebouncer {
+    pub window_ms: i64 = 2000
+    pub pending: Map<str, PendingTikFinityGift> = Map.new()
+    pub seen_final_counts: Map<str, i64> = Map.new()
+}
+
+pub fn TikFinityGiftDebouncer.new(window_ms: i64) -> TikFinityGiftDebouncer {
+    let w = if (window_ms <= 0) { 2000 } else { window_ms }
+    TikFinityGiftDebouncer { window_ms: w }
+}
+
+/// Submits a parsed TikFinity gift event. Non-streakable gifts and repeatEnd=true emit immediately
+/// (deduplicating repeated counts). Intermediate streak frames buffer until repeatEnd or flush_expired.
+pub fn TikFinityGiftDebouncer.submit(
+    mut d: TikFinityGiftDebouncer,
+    ev: tc_chat.Event,
+    gift_id: str,
+    group_id: str,
+    repeat_count: i64,
+    is_streakable: bool,
+    repeat_end: bool,
+    now_ms: i64,
+) -> Option<tc_chat.Event> {
+    let eff_cnt = if (repeat_count <= 0) { 1 } else { repeat_count }
+    let grp = if (group_id.trim().is_empty()) { "0" } else { group_id.trim() }
+    let key = "${ev.user_id}:${gift_id}:${grp}"
+    if (!is_streakable) {
+        return .Some(ev.clone())
+    }
+    if (repeat_end) {
+        let _ = d.pending.remove(key.clone())
+        let prev_final = d.seen_final_counts.lookup(key.clone()) ?? -1
+        if (eff_cnt <= prev_final) {
+            return .None
+        }
+        if (d.seen_final_counts.len() > 512u64) {
+            d.seen_final_counts = Map.new()
+        }
+        d.seen_final_counts.insert(key, eff_cnt)
+        return .Some(ev.clone())
+    }
+    if (d.pending.lookup(key.clone()) is .Some(prev)) {
+        if (eff_cnt <= prev.repeat_count) {
+            return .None
+        }
+    }
+    d.pending.insert(key, PendingTikFinityGift {
+        ev: ev.clone()
+        repeat_count: eff_cnt
+        last_update_ms: now_ms
+    })
+    .None
+}
+
+/// Flushes any pending streakable gifts whose last update is at least `window_ms` old.
+pub fn TikFinityGiftDebouncer.flush_expired(mut d: TikFinityGiftDebouncer, now_ms: i64) -> Vec<tc_chat.Event> {
+    let expired_keys: Vec<str> = []
+    let out: Vec<tc_chat.Event> = []
+    for k in d.pending.keys_view() {
+        if (d.pending.lookup(k) is .Some(item)) {
+            if (now_ms - item.last_update_ms >= d.window_ms) {
+                expired_keys.push(k.clone())
+                out.push(item.ev.clone())
+            }
+        }
+    }
+    for k in expired_keys {
+        let _ = d.pending.remove(k)
+    }
+    out
+}
+
+pub fn TikFinityGiftDebouncer.flush_all(mut d: TikFinityGiftDebouncer) -> Vec<tc_chat.Event> {
+    let out: Vec<tc_chat.Event> = []
+    for k in d.pending.keys_view() {
+        if (d.pending.lookup(k) is .Some(item)) {
+            out.push(item.ev.clone())
+        }
+    }
+    d.pending = Map.new()
+    out
+}
+
+// =========================================================================
+// TikFinity frame parser
+// =========================================================================
+
+@derive(Eq, Show)
+pub enum TikFinityParseOutcome {
+    Emit(tc_chat.Event)
+    Gift {
+        ev: tc_chat.Event
+        gift_id: str
+        group_id: str
+        repeat_count: i64
+        is_streakable: bool
+        repeat_end: bool
+    }
+    RoomUsers { channel: str, viewer_count: i64 }
+    Ignored { reason: str }
+}
+
+pub fn parse_tikfinity_frame(raw_json: str, configured_user: str) -> TikFinityParseOutcome {
+    let bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let ev_type = json_flex_str(cur, "event")
+    if (ev_type.is_empty()) {
+        return .Ignored { reason: "missing_event_type" }
+    }
+    let data_opt: Option<std.json.Cursor> = try { .Some(cur.field("data")?) } catch { _ => .None }
+    let .Some(d) = data_opt else {
+        return .Ignored { reason: "missing_data:${ev_type}" }
+    }
+    let channel = resolve_tikfinity_channel(
+        configured_user,
+        json_flex_str(d, "roomOwner"),
+        json_flex_str(d, "anchorUniqueId"),
+    )
+    let lower_ev = std.text.ascii_lower_str(ev_type)
+    let msg_id_raw = json_flex_str(d, "msgId")
+    let (user_id, user_name, display_name) = extract_tikfinity_user_fields(d)
+    let (roles, fan_lvl) = extract_tikfinity_roles(d)
+    let av_url = extract_tiktok_avatar_url(d)
+
+    if (lower_ev == "chat" || lower_ev == "comment") {
+        let text = json_flex_str(d, "comment")
+        if (text.is_empty()) {
+            return .Ignored { reason: "empty_chat:${channel}" }
+        }
+        return .Emit(tc_chat.Event {
+            id: make_tikfinity_id("tt-msg-", msg_id_raw, user_id)
+            platform: "tiktok"
+            kind: .Message
+            user_id: user_id
+            user_name: user_name
+            display_name: display_name
+            avatar_url: av_url
+            roles: roles
+            fan_club_level: fan_lvl
+            mentions: extract_tikfinity_mentions(text)
+            text: text
+        })
+    }
+
+    if (lower_ev == "gift") {
+        let nested_opt: Option<std.json.Cursor> = try { .Some(d.field("gift")?) } catch { _ => .None }
+        let gift_id_n = json_flex_i64(d, "giftId")
+        if (gift_id_n == 0) {
+            if (nested_opt is .Some(ng)) { gift_id_n = json_flex_i64(ng, "gift_id") }
+        }
+        let gift_name = json_flex_str(d, "giftName")
+        if (gift_name.is_empty()) {
+            if (nested_opt is .Some(ng)) { gift_name = json_flex_str(ng, "gift_name") }
+        }
+        if (gift_name.is_empty()) { gift_name = "Gift" }
+        let unit_diamonds = json_flex_i64(d, "diamondCount")
+        if (unit_diamonds <= 0) {
+            if (nested_opt is .Some(ng)) { unit_diamonds = json_flex_i64(ng, "diamond_count") }
+        }
+        if (unit_diamonds < 0) { unit_diamonds = 0 }
+        let gift_type = json_flex_i64(d, "giftType")
+        if (gift_type == 0) {
+            if (nested_opt is .Some(ng)) { gift_type = json_flex_i64(ng, "gift_type") }
+        }
+        let rep_cnt = json_flex_i64(d, "repeatCount")
+        if (rep_cnt <= 0) { rep_cnt = 1 }
+        let rep_end = json_flex_bool(d, "repeatEnd", false)
+        if (!rep_end) {
+            if (nested_opt is .Some(ng)) { rep_end = json_flex_bool(ng, "repeat_end", false) }
+        }
+        let group_id_n = json_flex_i64(d, "groupId")
+        let gift_id_s = if (gift_id_n != 0) { "${gift_id_n}" } else { gift_name.clone() }
+        let group_id_s = "${group_id_n}"
+        let total_diamonds = (unit_diamonds * rep_cnt).to_f64()
+        let ev = tc_chat.Event {
+            id: make_tikfinity_id("tt-gift-", msg_id_raw, user_id)
+            platform: "tiktok"
+            kind: .Gift
+            user_id: user_id
+            user_name: user_name
+            display_name: display_name
+            avatar_url: av_url
+            roles: roles
+            fan_club_level: fan_lvl
+            item_name: gift_name.clone()
+            count: rep_cnt
+            amount: total_diamonds
+            currency: "diamonds"
+            text: "Sent ${rep_cnt}x ${gift_name}!"
+        }
+        return .Gift {
+            ev: ev
+            gift_id: gift_id_s
+            group_id: group_id_s
+            repeat_count: rep_cnt
+            is_streakable: gift_type == 1
+            repeat_end: rep_end
+        }
+    }
+
+    if (lower_ev == "follow") {
+        return .Emit(tc_chat.Event {
+            id: make_tikfinity_id("tt-follow-", msg_id_raw, user_id)
+            platform: "tiktok"
+            kind: .Follow
+            user_id: user_id
+            user_name: user_name
+            display_name: display_name
+            avatar_url: av_url
+            roles: roles
+            fan_club_level: fan_lvl
+            text: "followed the stream!"
+        })
+    }
+
+    if (lower_ev == "share") {
+        return .Emit(tc_chat.Event {
+            id: make_tikfinity_id("tt-share-", msg_id_raw, user_id)
+            platform: "tiktok"
+            kind: .Share
+            user_id: user_id
+            user_name: user_name
+            display_name: display_name
+            avatar_url: av_url
+            roles: roles
+            fan_club_level: fan_lvl
+            text: "shared the stream!"
+        })
+    }
+
+    if (lower_ev == "social") {
+        let hint = std.text.ascii_lower_str("${json_flex_str(d, "displayType")} ${json_flex_str(d, "label")}")
+        if (hint.contains("follow")) {
+            return .Emit(tc_chat.Event {
+                id: make_tikfinity_id("tt-follow-", msg_id_raw, user_id)
+                platform: "tiktok"
+                kind: .Follow
+                user_id: user_id
+                user_name: user_name
+                display_name: display_name
+                avatar_url: av_url
+                roles: roles
+                fan_club_level: fan_lvl
+                text: "followed the stream!"
+            })
+        }
+        if (hint.contains("share")) {
+            return .Emit(tc_chat.Event {
+                id: make_tikfinity_id("tt-share-", msg_id_raw, user_id)
+                platform: "tiktok"
+                kind: .Share
+                user_id: user_id
+                user_name: user_name
+                display_name: display_name
+                avatar_url: av_url
+                roles: roles
+                fan_club_level: fan_lvl
+                text: "shared the stream!"
+            })
+        }
+        return .Ignored { reason: "social_other:${channel}" }
+    }
+
+    if (lower_ev == "like") {
+        let likes = json_flex_i64(d, "likeCount")
+        if (likes <= 0) {
+            return .Ignored { reason: "like_zero:${channel}" }
+        }
+        return .Emit(tc_chat.Event {
+            id: make_tikfinity_id("tt-like-", msg_id_raw, user_id)
+            platform: "tiktok"
+            kind: .Like
+            user_id: user_id
+            user_name: user_name
+            display_name: display_name
+            avatar_url: av_url
+            roles: roles
+            fan_club_level: fan_lvl
+            item_name: "like"
+            count: likes
+            amount: likes.to_f64()
+            currency: "likes"
+            text: "sent ${likes} likes"
+        })
+    }
+
+    if (lower_ev == "subscribe" || lower_ev == "superfan") {
+        let gift_cnt = json_flex_i64(d, "giftSubCount")
+        if (gift_cnt > 0) {
+            return .Emit(tc_chat.Event {
+                id: make_tikfinity_id("tt-giftsub-", msg_id_raw, user_id)
+                platform: "tiktok"
+                kind: .GiftSub
+                user_id: user_id
+                user_name: user_name
+                display_name: display_name
+                avatar_url: av_url
+                roles: roles
+                fan_club_level: fan_lvl
+                count: gift_cnt
+                text: "gifted ${gift_cnt} TikTok sub(s)!"
+            })
+        }
+        let months = json_flex_i64(d, "subMonth")
+        if (months < 1) { months = 1 }
+        let kind: tc_chat.EventKind = if (months > 1) { .Resub } else { .Sub }
+        let text = if (months > 1) { "resubscribed (${months} months) on TikTok!" } else { "subscribed on TikTok!" }
+        return .Emit(tc_chat.Event {
+            id: make_tikfinity_id("tt-sub-", msg_id_raw, user_id)
+            platform: "tiktok"
+            kind: kind
+            user_id: user_id
+            user_name: user_name
+            display_name: display_name
+            avatar_url: av_url
+            roles: roles
+            fan_club_level: fan_lvl
+            months: months
+            text: text
+        })
+    }
+
+    if (lower_ev == "roomuser") {
+        return .RoomUsers { channel: channel, viewer_count: json_flex_i64(d, "viewerCount") }
+    }
+
+    .Ignored { reason: "unknown_event:${lower_ev}" }
+}
+
+/// Runs one TikFinity Desktop local WebSocket inbound session with combo gift debouncing
+/// and optional payload-free debug diagnostics. Username is optional.
+pub fn run_tikfinity_session_once(
+    ws_url: str,
+    username: str,
+    debug_logging: bool,
+    stop_flag: std.sync.Atomic<bool>,
+    global_stop: std.sync.Atomic<bool>,
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let valid_url = match (validate_tikfinity_ws_url(ws_url)) {
+        .Ok(u) => u
+        .Err(msg) => {
+            on_status(false, msg)
+            return false
+        }
+    }
+    let detail = "TikFinity (${valid_url})"
+    on_status(false, "Connecting ${detail}...")
+    let dial_cfg = http.WsDialConfig {
+        allow_insecure: std.text.ascii_lower_str(valid_url).starts_with("ws://")
+        allow_private_ips: true
+        connect_timeout_ms: 10000u64
+    }
+    let ws = http.WsConn.connect(valid_url, [], .None, dial_cfg) catch {
+        err => {
+            on_status(false, "${detail} connect failed: ${err}")
+            return false
+        }
+    }
+    let closed_cleanly = false
+    errdefer {
+        if (!closed_cleanly) {
+            http.WsConn.abort(move ws)
+        }
+    }
+    on_status(true, "Connected ${detail}")
+    let debouncer = TikFinityGiftDebouncer.new(2000)
+    let diag_seen: Set<str> = Set.new()
+    while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
+        let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        for ready in debouncer.flush_expired(now_ms) {
+            on_event(ready)
+        }
+        let dl = http.read_deadline(std.sys.Clock.now(), 250u64)
+        let ev_opt: Option<http.WsEvent> = try {
+            ws.next_event(dl)?
+        } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => .None
+            err => {
+                for ready in debouncer.flush_all() { on_event(ready) }
+                on_status(false, "${detail} disconnected: ${err}")
+                closed_cleanly = true
+                http.WsConn.abort(move ws)
+                return true
+            }
+        }
+        if (ev_opt is .Some(ev)) {
+            match (ev) {
+                .Message(msg) => {
+                    if (msg is .Text(raw)) {
+                        match (parse_tikfinity_frame(raw, username)) {
+                            .Emit(cev) => on_event(cev)
+                            .Gift { ev: gev, gift_id, group_id, repeat_count, is_streakable, repeat_end } => {
+                                let t_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+                                if (debouncer.submit(gev, gift_id, group_id, repeat_count, is_streakable, repeat_end, t_ms) is .Some(ready)) {
+                                    on_event(ready)
+                                }
+                            }
+                            .RoomUsers { .. } => ()
+                            .Ignored { reason } => {
+                                if (debug_logging && !diag_seen.contains(reason)) {
+                                    if (diag_seen.len() < 256u64) {
+                                        let _ = diag_seen.insert(reason.clone())
+                                    }
+                                    on_status(true, "TikFinity diag: ${reason}")
+                                }
+                            }
+                        }
+                    }
+                }
+                .Ping(_) => ()
+                .Closed(_) => {
+                    for ready in debouncer.flush_all() { on_event(ready) }
+                    on_status(false, "${detail} closed")
+                    closed_cleanly = true
+                    http.WsConn.abort(move ws)
+                    return true
+                }
+                _ => ()
+            }
+        }
+    }
+    for ready in debouncer.flush_all() { on_event(ready) }
+    closed_cleanly = true
+    http.WsConn.close(move ws, http.WsClose.normal(), 1500u64)
+    on_status(false, "Disconnected ${detail}")
+    true
+}
+
+/// Runs the TikFinity Desktop local WebSocket loop with 2s -> 30s exponential backoff.
+pub fn run_tikfinity_inbound_live(
+    ws_url: str,
+    username: str,
+    debug_logging: bool,
+    stop_flag: std.sync.Atomic<bool>,
+    global_stop: std.sync.Atomic<bool>,
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let eff_url = normalize_tikfinity_ws_url(ws_url)
+    let sup = BackoffSupervisor.new(2000u64, 30000u64)
+    while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
+        let had = run_tikfinity_session_once(eff_url, username, debug_logging, stop_flag, global_stop, on_status, on_event)
+        if (stop_flag.load(.Relaxed) || global_stop.load(.Relaxed)) { break }
+        if (had) { sup.reset() }
+        let delay = sup.next_delay_ms()
+        on_status(false, "TikFinity reconnecting in ${delay / 1000u64}s (attempt ${sup.attempts})...")
+        if (!sleep_cancelable(delay, stop_flag, global_stop)) { break }
+    }
+}
+
+test "tikfinity inbound url and mode normalization" {
+    assert normalize_tiktok_inbound_mode("") == TIKTOK_INBOUND_DIRECT
+    assert normalize_tiktok_inbound_mode("webcast") == TIKTOK_INBOUND_DIRECT
+    assert normalize_tiktok_inbound_mode("DIRECT") == TIKTOK_INBOUND_DIRECT
+    assert normalize_tiktok_inbound_mode("TikFinity") == TIKTOK_INBOUND_TIKFINITY
+    assert normalize_tikfinity_ws_url("") == DEFAULT_TIKFINITY_WS_URL
+    assert normalize_tikfinity_ws_url("http://127.0.0.1:21213/") == DEFAULT_TIKFINITY_WS_URL
+    assert normalize_tikfinity_ws_url("wss://127.0.0.1:21214/ws") == "wss://127.0.0.1:21214/ws"
+    assert resolve_tikfinity_channel("", "", "") == "tikfinity"
+    assert resolve_tikfinity_channel("", "@streamer_a", "") == "streamer_a"
+    assert resolve_tikfinity_channel("@custom_ch", "@streamer_a", "") == "custom_ch"
+}
+
+test "tikfinity parser coerces mixed numeric/string fields and maps all events" {
+    // Chat with numeric userId/msgId, badges, and mentions (no username configured!)
+    let chat_j = "{\"event\":\"chat\",\"data\":{\"msgId\":9001,\"userId\":42,\"uniqueId\":\"@alice\",\"nickname\":\"Alice\",\"comment\":\"hi @bob!\",\"isModerator\":1,\"teamMemberLevel\":\"5\",\"userBadges\":[{\"type\":\"subscriber\",\"name\":\"Sub\"}]}}"
+    match (parse_tikfinity_frame(chat_j, "")) {
+        .Emit(ev) => {
+            assert ev.id == "tt-msg-9001"
+            assert ev.platform == "tiktok" && ev.kind == .Message
+            assert ev.user_id == "42" && ev.user_name == "alice" && ev.display_name == "Alice"
+            assert ev.fan_club_level == 5
+            assert ev.roles.contains("mod") && ev.roles.contains("subscriber") && ev.roles.contains("fan_club")
+            assert ev.mentions == ["bob"]
+        }
+        _ => assert false
+    }
+
+    // Empty chat ignored
+    assert parse_tikfinity_frame("{\"event\":\"chat\",\"data\":{\"comment\":\"   \"}}", "") is .Ignored { .. }
+
+    // Nested gift with combo debouncing
+    let g1 = "{\"event\":\"gift\",\"data\":{\"msgId\":\"g1\",\"userId\":\"u1\",\"uniqueId\":\"bob\",\"groupId\":77,\"repeatCount\":\"2\",\"repeatEnd\":0,\"gift\":{\"gift_id\":5655,\"gift_name\":\"Rose\",\"diamond_count\":\"1\",\"gift_type\":1}}}"
+    let g2 = "{\"event\":\"gift\",\"data\":{\"msgId\":\"g2\",\"userId\":\"u1\",\"uniqueId\":\"bob\",\"groupId\":77,\"repeatCount\":5,\"repeatEnd\":1,\"gift\":{\"gift_id\":5655,\"gift_name\":\"Rose\",\"diamond_count\":1,\"gift_type\":1}}}"
+    let deb = TikFinityGiftDebouncer.new(2000)
+    match (parse_tikfinity_frame(g1, "")) {
+        .Gift { ev, gift_id, group_id, repeat_count, is_streakable, repeat_end } => {
+            assert gift_id == "5655" && group_id == "77" && is_streakable && !repeat_end && repeat_count == 2
+            assert deb.submit(ev, gift_id, group_id, repeat_count, is_streakable, repeat_end, 1000) is .None
+        }
+        _ => assert false
+    }
+    match (parse_tikfinity_frame(g2, "")) {
+        .Gift { ev, gift_id, group_id, repeat_count, is_streakable, repeat_end } => {
+            assert repeat_end && repeat_count == 5
+            let .Some(emitted) = deb.submit(ev.clone(), gift_id, group_id, repeat_count, is_streakable, repeat_end, 1500) else { assert false; return }
+            assert emitted.count == 5 && emitted.amount == 5.0 && emitted.item_name == "Rose"
+            // Duplicate final count suppressed
+            assert deb.submit(ev, gift_id, group_id, repeat_count, is_streakable, repeat_end, 1600) is .None
+        }
+        _ => assert false
+    }
+
+    // Flush expired intermediate streak
+    match (parse_tikfinity_frame(g1, "")) {
+        .Gift { ev, gift_id, group_id, repeat_count, is_streakable, repeat_end } => {
+            assert deb.submit(ev, gift_id, group_id, repeat_count, is_streakable, repeat_end, 1000) is .None
+            assert deb.flush_expired(2500).len() == 0u64
+            let flushed = deb.flush_expired(3000)
+            assert flushed.len() == 1u64 && flushed[0].count == 2
+        }
+        _ => assert false
+    }
+
+    // Follow, share, social follow/share, like, sub, resub, gift_sub
+    assert match (parse_tikfinity_frame("{\"event\":\"follow\",\"data\":{\"uniqueId\":\"c\"}}", "")) { .Emit(e) => e.kind == .Follow, _ => false }
+    assert match (parse_tikfinity_frame("{\"event\":\"share\",\"data\":{\"uniqueId\":\"c\"}}", "")) { .Emit(e) => e.kind == .Share, _ => false }
+    assert match (parse_tikfinity_frame("{\"event\":\"social\",\"data\":{\"uniqueId\":\"c\",\"displayType\":\"pm_mt_guidance_share\"}}", "")) { .Emit(e) => e.kind == .Share, _ => false }
+    assert match (parse_tikfinity_frame("{\"event\":\"social\",\"data\":{\"uniqueId\":\"c\",\"label\":\"followed\"}}", "")) { .Emit(e) => e.kind == .Follow, _ => false }
+    assert match (parse_tikfinity_frame("{\"event\":\"like\",\"data\":{\"uniqueId\":\"c\",\"likeCount\":\"12\"}}", "")) { .Emit(e) => e.kind == .Like && e.count == 12, _ => false }
+    assert match (parse_tikfinity_frame("{\"event\":\"subscribe\",\"data\":{\"uniqueId\":\"c\",\"subMonth\":1}}", "")) { .Emit(e) => e.kind == .Sub && e.months == 1, _ => false }
+    assert match (parse_tikfinity_frame("{\"event\":\"superfan\",\"data\":{\"uniqueId\":\"c\",\"subMonth\":\"4\"}}", "")) { .Emit(e) => e.kind == .Resub && e.months == 4, _ => false }
+    assert match (parse_tikfinity_frame("{\"event\":\"subscribe\",\"data\":{\"uniqueId\":\"c\",\"giftSubCount\":3}}", "")) { .Emit(e) => e.kind == .GiftSub && e.count == 3, _ => false }
+    assert parse_tikfinity_frame("{\"event\":\"roomUser\",\"data\":{\"viewerCount\":88}}", "") is .RoomUsers { viewer_count: 88, .. }
+    assert parse_tikfinity_frame("{\"event\":\"mysteryFrame\",\"data\":{}}", "") is .Ignored { .. }
+}

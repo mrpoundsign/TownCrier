@@ -696,10 +696,125 @@ pub fn render_overlay_sdk_js() -> str {
 
     let es = null;
     let sseReconnectTimer = null;
+    let sseProbeInFlight = false;
+    let sseStopped = false;
+    let sseNetAttempt = 0;
+    let sseAuthFailures = 0;
+    let sseReauthPendingConfirm = false;
     let closedByCaller = false;
     let hasDisconnected = false;
+    const SSE_BASE_DELAY_MS = 2000;
+    const SSE_MAX_DELAY_MS = 30000;
+    const SSE_MAX_AUTH_FAILURES = 5;
     const desiredEvents = new Set(Array.isArray(opts.events) ? opts.events.filter(Boolean) : []);
     const boundOnES = new Set();
+
+    function clearReconnectTimer() {
+      if (sseReconnectTimer) {
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = null;
+      }
+    }
+
+    function scheduleSSEReconnect() {
+      if (closedByCaller || sseStopped || sseReconnectTimer || sseProbeInFlight) return;
+      const attempt = Math.max(sseNetAttempt, sseAuthFailures);
+      const raw = Math.min(SSE_MAX_DELAY_MS, SSE_BASE_DELAY_MS * Math.pow(2, attempt));
+      const jitter = (Math.random() * 2 - 1) * 0.15;
+      const delayMs = Math.max(100, Math.round(raw * (1 + jitter)));
+      sseReconnectTimer = setTimeout(probeAndReconnectSSE, delayMs);
+    }
+
+    function probeAndReconnectSSE() {
+      sseReconnectTimer = null;
+      if (closedByCaller || sseStopped || sseProbeInFlight || !pluginUUID || (preview && !opts.connectInPreview)) return;
+      if (typeof fetch !== 'function') {
+        connectSSE();
+        return;
+      }
+      sseProbeInFlight = true;
+      fetch(cacheBust('/plugins/' + encodeURIComponent(pluginUUID) + '/state' + qSuffix), { cache: 'no-store', credentials: 'same-origin' })
+        .then(function(res) {
+          if (closedByCaller || sseStopped) {
+            sseProbeInFlight = false;
+            return;
+          }
+          if (res && res.ok) {
+            sseProbeInFlight = false;
+            sseReauthPendingConfirm = false;
+            sseNetAttempt = 0;
+            sseAuthFailures = 0;
+            connectSSE();
+            return;
+          }
+          const status = res ? Number(res.status || 0) : 0;
+          if (status === 401) {
+            if (sseReauthPendingConfirm) {
+              sseReauthPendingConfirm = false;
+              sseAuthFailures += 1;
+              if (sseAuthFailures >= SSE_MAX_AUTH_FAILURES) {
+                sseStopped = true;
+                sseProbeInFlight = false;
+                return;
+              }
+            }
+            const reauthUrl = (window.location && window.location.href) ? String(window.location.href) : '';
+            if (!reauthUrl) {
+              sseProbeInFlight = false;
+              sseAuthFailures += 1;
+              if (sseAuthFailures >= SSE_MAX_AUTH_FAILURES) {
+                sseStopped = true;
+                return;
+              }
+              scheduleSSEReconnect();
+              return;
+            }
+            return fetch(reauthUrl, { cache: 'no-store', credentials: 'same-origin' })
+              .then(function(reRes) {
+                if (closedByCaller || sseStopped) {
+                  sseProbeInFlight = false;
+                  return;
+                }
+                const reStatus = reRes ? Number(reRes.status || 0) : 0;
+                if (reRes && reRes.ok) {
+                  sseProbeInFlight = false;
+                  sseReauthPendingConfirm = true;
+                  sseNetAttempt = 0;
+                  connectSSE();
+                  return;
+                }
+                if (reStatus === 401 || reStatus === 403) {
+                  sseProbeInFlight = false;
+                  sseAuthFailures += 1;
+                  if (sseAuthFailures >= SSE_MAX_AUTH_FAILURES) {
+                    sseStopped = true;
+                    return;
+                  }
+                  scheduleSSEReconnect();
+                  return;
+                }
+                sseProbeInFlight = false;
+                sseNetAttempt += 1;
+                scheduleSSEReconnect();
+              })
+              .catch(function() {
+                sseProbeInFlight = false;
+                if (closedByCaller || sseStopped) return;
+                sseNetAttempt += 1;
+                scheduleSSEReconnect();
+              });
+          }
+          sseProbeInFlight = false;
+          sseNetAttempt += 1;
+          scheduleSSEReconnect();
+        })
+        .catch(function() {
+          sseProbeInFlight = false;
+          if (closedByCaller || sseStopped) return;
+          sseNetAttempt += 1;
+          scheduleSSEReconnect();
+        });
+    }
 
     function bindEventName(name) {
       if (!name) return;
@@ -716,10 +831,7 @@ pub fn render_overlay_sdk_js() -> str {
 
     function connectSSE() {
       if (closedByCaller || !pluginUUID || (preview && !opts.connectInPreview)) return;
-      if (sseReconnectTimer) {
-        clearTimeout(sseReconnectTimer);
-        sseReconnectTimer = null;
-      }
+      clearReconnectTimer();
       if (es) {
         try { es.close(); } catch (_) {}
         es = null;
@@ -727,9 +839,14 @@ pub fn render_overlay_sdk_js() -> str {
       boundOnES.clear();
       es = new EventSource('/plugins/' + encodeURIComponent(pluginUUID) + '/events' + qSuffix);
       es.onopen = function() {
+        sseReauthPendingConfirm = false;
+        sseNetAttempt = 0;
+        sseAuthFailures = 0;
+        sseStopped = false;
         if (hasDisconnected) {
           hasDisconnected = false;
           fetchWidgetStyle();
+          fetchState();
         }
       };
       es.addEventListener('style', function(ev) {
@@ -774,8 +891,8 @@ pub fn render_overlay_sdk_js() -> str {
           try { es.close(); } catch (_) {}
           es = null;
         }
-        if (!closedByCaller && !sseReconnectTimer) {
-          sseReconnectTimer = setTimeout(connectSSE, 2000);
+        if (!closedByCaller) {
+          scheduleSSEReconnect();
         }
       };
       desiredEvents.forEach(function(name) {
@@ -785,10 +902,9 @@ pub fn render_overlay_sdk_js() -> str {
 
     function closeConnection() {
       closedByCaller = true;
-      if (sseReconnectTimer) {
-        clearTimeout(sseReconnectTimer);
-        sseReconnectTimer = null;
-      }
+      sseStopped = true;
+      sseProbeInFlight = false;
+      clearReconnectTimer();
       if (es) {
         try { es.close(); } catch (_) {}
         es = null;
@@ -807,6 +923,20 @@ pub fn render_overlay_sdk_js() -> str {
       }
       if (ev.data.type === 'tc:overlay:close') {
         closeConnection();
+        return;
+      }
+      if (ev.data.type === 'tc:overlay:reauth') {
+        if (!closedByCaller && pluginUUID && (!preview || opts.connectInPreview)) {
+          sseStopped = false;
+          sseProbeInFlight = false;
+          sseNetAttempt = 0;
+          sseAuthFailures = 0;
+          sseReauthPendingConfirm = false;
+          clearReconnectTimer();
+          fetchWidgetStyle();
+          fetchState();
+          connectSSE();
+        }
         return;
       }
       if (ev.data.type !== 'tc:overlay:style') {
@@ -898,7 +1028,14 @@ test "plugin overlay path sanitization, MIME whitelist, base64 decode, and manif
     assert !sdk.contains("lines.join('\n')")
     assert sdk.contains("subscribeEvent:")
     assert sdk.contains("bindEventName(")
-    assert sdk.contains("setTimeout(connectSSE, 2000)")
+    assert sdk.contains("SSE_BASE_DELAY_MS = 2000")
+    assert sdk.contains("SSE_MAX_DELAY_MS = 30000")
+    assert sdk.contains("SSE_MAX_AUTH_FAILURES = 5")
+    assert sdk.contains("scheduleSSEReconnect()")
+    assert sdk.contains("probeAndReconnectSSE")
+    assert sdk.contains("credentials: 'same-origin'")
+    assert sdk.contains("tc:overlay:reauth")
+    assert !sdk.contains("setTimeout(connectSSE, 2000)")
     assert sdk.contains("onEvent: function(fnOrName, maybeFn)")
     assert sdk.contains("outerOrPayload.payload")
 }

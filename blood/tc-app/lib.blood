@@ -21,16 +21,81 @@ pub struct Session {
     pub moderation: ModerationTracker = ModerationTracker {}
     pub stt_coalescer: SttLogCoalescer = SttLogCoalescer.new()
     pub tiktok_likes: TikTokLikeTracker = TikTokLikeTracker.new()
+    pub tiktok_share_seen: Set<str> = Set.new()
     pub stream_sessions: StreamSessionManager = StreamSessionManager.new(tc_config.DEFAULT_SESSION_RESUME_WINDOW_MINUTES)
     pub tiktok_dedup: tc_platforms.TikTokGiftDedup = tc_platforms.TikTokGiftDedup {}
     pub processed_events: u64 = 0
     pub ignored_bot_events: u64 = 0
     pub suppressed_copypasta: u64 = 0
+    pub suppressed_tiktok_shares: u64 = 0
+    pub last_outcome: str = ""
+    pub last_outcome_detail: str = ""
     pub tts_enabled: bool = true
 }
 
 pub fn Session.new() -> Session {
     Session {}
+}
+
+pub fn tiktok_share_dedupe_key(ev: tc_chat.Event) -> str {
+    let platform = std.text.ascii_lower_str(ev.platform.trim())
+    let user_id = ev.user_id.trim()
+    if (!user_id.is_empty()) {
+        return "${platform}:id:${user_id}"
+    }
+    let user_name = std.text.ascii_lower_str(ev.user_name.trim())
+    if (!user_name.is_empty()) {
+        return "${platform}:user:${user_name}"
+    }
+    let display_name = std.text.ascii_lower_str(ev.display_name.trim())
+    if (!display_name.is_empty()) {
+        return "${platform}:name:${display_name}"
+    }
+    ""
+}
+
+/// Records a TikTok share viewer for the current session and returns true if this viewer
+/// has already had a TikTok share announced in the current session.
+pub fn Session.mark_tiktok_share_seen(mut s: Session, ev: tc_chat.Event) -> bool {
+    let key = tiktok_share_dedupe_key(ev)
+    if (key.is_empty()) {
+        return false
+    }
+    if (s.tiktok_share_seen.contains(key)) {
+        return true
+    }
+    let _ = s.tiktok_share_seen.insert(key)
+    false
+}
+
+pub fn Session.reset_tiktok_share_seen(mut s: Session) {
+    s.tiktok_share_seen = Set.new()
+}
+
+pub fn Session.start(mut s: Session) {
+    s.reset_tiktok_share_seen()
+}
+
+pub fn Session.stop(mut s: Session) {
+    s.reset_tiktok_share_seen()
+}
+
+pub fn Session.close(mut s: Session) {
+    s.reset_tiktok_share_seen()
+}
+
+pub fn Session.update_platform_live(
+    mut s: Session,
+    platform: str,
+    channel: str,
+    live: bool,
+    now_ms: i64,
+) -> StreamSessionTransition {
+    let tr = s.stream_sessions.update_platform_live(platform, channel, live, now_ms)
+    if (tr.should_reset_tiktok_shares()) {
+        s.reset_tiktok_share_seen()
+    }
+    tr
 }
 
 // Processes an inbound normalized stream event end-to-end.
@@ -47,24 +112,62 @@ pub fn Session.handle_event_opts(
     broadcaster_name: str,
     ignore_broadcaster: bool,
 ) -> bool {
+    s.handle_event_with_notif(move ev, now_ms, skip_bot_cmd, broadcaster_name, ignore_broadcaster, true)
+}
+
+pub fn Session.handle_event_with_notif(
+    mut s: Session,
+    move ev: tc_chat.Event,
+    now_ms: i64,
+    skip_bot_cmd: bool,
+    broadcaster_name: str,
+    ignore_broadcaster: bool,
+    notification_enabled: bool,
+) -> bool {
     s.processed_events += 1
+    s.last_outcome = ""
+    s.last_outcome_detail = ""
 
     // 1. Known-bot filtering (allow paid/event messages through)
     if (s.config.bots.ignore_known_bots && !ev.is_paid_or_event()) {
         if (s.bots.is_bot_for_platform(ev.platform, ev.user_name, ev.is_bot_signal, broadcaster_name, ignore_broadcaster)) {
             s.ignored_bot_events += 1
+            s.last_outcome = tc_eventlog.OUTCOME_DROPPED_BOT
+            s.last_outcome_detail = "Ignored known bot"
             return false
         }
     }
 
-    // 2. Ignore mentions check
+    // 2. Notification enabled gate (must run before TikTok share dedup so disabled
+    //    shares do not consume a viewer's first announcement for the session).
+    if (!notification_enabled && ev.kind != .Message) {
+        s.last_outcome = tc_eventlog.OUTCOME_DROPPED_DISABLED
+        s.last_outcome_detail = "Notification disabled"
+        return false
+    }
+
+    // 2a. Per-session TikTok share TTS deduplication (Issue #297)
+    if (std.text.ascii_lower_str(ev.platform.trim()) == "tiktok" && ev.kind == .Share) {
+        if (s.mark_tiktok_share_seen(ev)) {
+            s.suppressed_tiktok_shares += 1
+            s.last_outcome = tc_eventlog.OUTCOME_DROPPED_SANITIZED
+            s.last_outcome_detail = "Duplicate TikTok share suppressed for TTS"
+            return false
+        }
+    }
+
+    // 2b. Ignore mentions check
     if (ev.kind == .Message && tc_chat.should_ignore_mention(s.config.safety.ignore_mentions_mode, false, ev.text)) {
+        s.last_outcome = tc_eventlog.OUTCOME_DROPPED_SANITIZED
+        s.last_outcome_detail = "Ignored mention"
         return false
     }
 
     // 3. Copypasta suppression on normal chat
     if (ev.kind == .Message && s.router.copypasta.is_duplicate(ev.text, now_ms)) {
         s.suppressed_copypasta += 1
+        s.last_outcome = tc_eventlog.OUTCOME_DROPPED_SANITIZED
+        s.last_outcome_detail = "Duplicate copypasta suppressed"
         return false
     }
 
@@ -94,17 +197,24 @@ pub fn Session.handle_event_opts(
             }
             s.bot_engine.spoken_outputs.clear()
             s.ws_state.queue_depth = s.queue.depth().to_i64()
+            s.last_outcome = tc_eventlog.OUTCOME_QUEUED
             return true
         }
     }
 
-    if (!s.tts_enabled || s.queue.panicked) {
+    if (!s.tts_enabled) {
+        s.last_outcome = tc_eventlog.OUTCOME_TTS_DISABLED
+        return false
+    }
+    if (s.queue.panicked) {
+        s.last_outcome = tc_eventlog.OUTCOME_DROPPED_PANIC
         return false
     }
 
     // 5. Route speech (D42 rules + sanitizer + 19+ alert templates + coalescing)
     let resolved = s.router.route(s.config.base, ev, now_ms)
     if (resolved.text.trim().is_empty()) {
+        s.last_outcome = tc_eventlog.OUTCOME_DROPPED_SANITIZED
         return false
     }
 
@@ -125,6 +235,7 @@ pub fn Session.handle_event_opts(
         is_paid_event: is_paid
     })
     s.ws_state.queue_depth = s.queue.depth().to_i64()
+    s.last_outcome = if (enq) { tc_eventlog.OUTCOME_QUEUED } else { tc_eventlog.OUTCOME_SKIPPED }
     enq
 }
 
@@ -199,4 +310,130 @@ test "session integrates offline language detect and tiktok gift dedup" {
     assert s.tiktok_dedup.should_emit("u1", "galaxy", 1, false)
     assert !s.tiktok_dedup.should_emit("u1", "galaxy", 1, false)
     assert s.tiktok_dedup.should_emit("u1", "galaxy", 2, true)
+}
+
+test "tiktok_share_dedupe_key prioritizes user_id, lower user_name, then lower display_name" {
+    assert tiktok_share_dedupe_key(tc_chat.Event {
+        platform: "TikTok"
+        user_id: " 12345 "
+        user_name: "Alice"
+        display_name: "Alice Display"
+    }) == "tiktok:id:12345"
+    assert tiktok_share_dedupe_key(tc_chat.Event {
+        platform: "tiktok"
+        user_id: "  "
+        user_name: " Bob_TT "
+        display_name: "Bob Display"
+    }) == "tiktok:user:bob_tt"
+    assert tiktok_share_dedupe_key(tc_chat.Event {
+        platform: "tiktok"
+        display_name: " Carol Display "
+    }) == "tiktok:name:carol display"
+    assert tiktok_share_dedupe_key(tc_chat.Event { platform: "tiktok" }) == ""
+}
+
+test "session deduplicates tiktok share tts per session while logging every share" {
+    let s = Session.new()
+
+    // 1. First share by user_id -> queued
+    assert s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-s1", platform: "tiktok", kind: .Share
+        user_id: "uid-100", user_name: "alice", display_name: "Alice"
+    }, 1000, true, "", false, true)
+    assert s.last_outcome == tc_eventlog.OUTCOME_QUEUED
+
+    // 2. Repeat share with same user_id (different handle/display) -> suppressed
+    assert !s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-s2", platform: "tiktok", kind: .Share
+        user_id: "uid-100", user_name: "alice_renamed", display_name: "Alice 2"
+    }, 2000, true, "", false, true)
+    assert s.last_outcome == tc_eventlog.OUTCOME_DROPPED_SANITIZED
+    assert std.text.ascii_lower_str(s.last_outcome_detail).contains("duplicate")
+
+    // 3. Fallback user_name dedupe (case-insensitive)
+    assert s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-u1", platform: "tiktok", kind: .Share
+        user_name: "BobUser", display_name: "Bob"
+    }, 3000, true, "", false, true)
+    assert !s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-u2", platform: "tiktok", kind: .Share
+        user_name: " bobuser ", display_name: "Other"
+    }, 4000, true, "", false, true)
+    assert s.last_outcome == tc_eventlog.OUTCOME_DROPPED_SANITIZED
+
+    // 4. Fallback display_name dedupe (case-insensitive)
+    assert s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-n1", platform: "tiktok", kind: .Share
+        display_name: "Carol"
+    }, 5000, true, "", false, true)
+    assert !s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-n2", platform: "tiktok", kind: .Share
+        display_name: " carol "
+    }, 6000, true, "", false, true)
+    assert s.last_outcome == tc_eventlog.OUTCOME_DROPPED_SANITIZED
+
+    // 5. Non-TikTok share is NOT deduplicated
+    assert s.handle_event_with_notif(tc_chat.Event {
+        id: "yt-s1", platform: "youtube", kind: .Share
+        user_id: "yt-1", user_name: "dave"
+    }, 7000, true, "", false, true)
+    assert s.handle_event_with_notif(tc_chat.Event {
+        id: "yt-s2", platform: "youtube", kind: .Share
+        user_id: "yt-1", user_name: "dave"
+    }, 8000, true, "", false, true)
+
+    assert s.suppressed_tiktok_shares == 3u64
+    assert s.queue.depth() == 5u64
+}
+
+test "disabled tiktok share does not consume slot and session/stream resets clear seen set" {
+    let s = Session.new()
+
+    // Disabled share -> dropped_disabled, must NOT mark viewer as seen
+    assert !s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-d1", platform: "tiktok", kind: .Share
+        user_id: "uid-300", user_name: "early_sharer", display_name: "EarlySharer"
+    }, 1000, true, "", false, false)
+    assert s.last_outcome == tc_eventlog.OUTCOME_DROPPED_DISABLED
+    assert s.tiktok_share_seen.len() == 0u64
+
+    // Enabled share -> queued
+    assert s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-e1", platform: "tiktok", kind: .Share
+        user_id: "uid-300", user_name: "early_sharer", display_name: "EarlySharer"
+    }, 2000, true, "", false, true)
+    assert s.last_outcome == tc_eventlog.OUTCOME_QUEUED
+
+    // Repeat -> suppressed
+    assert !s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-e2", platform: "tiktok", kind: .Share
+        user_id: "uid-300", user_name: "early_sharer", display_name: "EarlySharer"
+    }, 3000, true, "", false, true)
+    assert s.last_outcome == tc_eventlog.OUTCOME_DROPPED_SANITIZED
+
+    // start() / stop() / close() all reset seen set
+    s.start()
+    assert s.tiktok_share_seen.len() == 0u64
+    assert s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-r1", platform: "tiktok", kind: .Share, user_id: "uid-300", user_name: "early_sharer"
+    }, 4000, true, "", false, true)
+    s.stop()
+    assert s.tiktok_share_seen.len() == 0u64
+    assert s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-r2", platform: "tiktok", kind: .Share, user_id: "uid-300", user_name: "early_sharer"
+    }, 5000, true, "", false, true)
+    s.close()
+    assert s.tiktok_share_seen.len() == 0u64
+    assert s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-r3", platform: "tiktok", kind: .Share, user_id: "uid-300", user_name: "early_sharer"
+    }, 6000, true, "", false, true)
+
+    // Stream start transition (.Started) resets seen set
+    let tr = s.update_platform_live("tiktok", "myshop", true, 7000)
+    assert tr.should_reset_tiktok_shares()
+    assert s.tiktok_share_seen.len() == 0u64
+    assert s.handle_event_with_notif(tc_chat.Event {
+        id: "tt-r4", platform: "tiktok", kind: .Share, user_id: "uid-300", user_name: "early_sharer"
+    }, 8000, true, "", false, true)
+    assert s.last_outcome == tc_eventlog.OUTCOME_QUEUED
 }

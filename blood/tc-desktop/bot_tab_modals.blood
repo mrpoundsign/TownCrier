@@ -1261,6 +1261,7 @@ pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
         .SetSbServerPortText(p) => { s.sb_server_port_text = p; mark_dirty(mut s); true }
         .ToggleSbBridgeAutoReconnect => { s.sb_bridge_auto_reconnect = !s.sb_bridge_auto_reconnect; mark_dirty(mut s); true }
         .ToggleSbBridgeForwardEvents => { s.sb_bridge_forward_events = !s.sb_bridge_forward_events; mark_dirty(mut s); true }
+        .ToggleSbBridgeProxyUnmatched => { s.sb_bridge_proxy_unmatched = !s.sb_bridge_proxy_unmatched; mark_dirty(mut s); true }
         .SetSbBridgeHost(h) => { s.sb_bridge_host = h; mark_dirty(mut s); true }
         .SetSbBridgePortText(p) => { s.sb_bridge_port_text = p; mark_dirty(mut s); true }
         .SetSbBridgeEndpoint(e) => { s.sb_bridge_endpoint = e; mark_dirty(mut s); true }

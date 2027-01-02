@@ -773,5 +773,28 @@ test "live log preset edit, create, and delete persist show_stt=false across sav
         let re4 = tc_config.load_app_config_safe(cfg_p)
         assert re4.config.websocket.plugin_overlay_styles.get_view("demo:widget") is .Some(ps) &&
             ps.hide_card_borders && !ps.use_host_theme && ps.custom_css == ".card { border-radius: 8px; }"
+
+        // 5. TikTok inbound mode, debug logging, TikFinity WS URL, and SB bridge proxy serialize directly
+        let tt_idx_opt: Option<u64> = .None
+        for i in 0..s3.platforms.len() {
+            if (s3.platforms[i].id == "tiktok") { tt_idx_opt = .Some(i) }
+        }
+        let .Some(tt_idx) = tt_idx_opt else { assert false; return }
+        apply_msg(mut s3, .TogglePlatformDebugLogging(tt_idx), mut cmds)
+        apply_msg(mut s3, .SetPlatformTikTokInboundMode(tt_idx, "tikfinity"), mut cmds)
+        apply_msg(mut s3, .SetPlatformTikFinityWsUrl(tt_idx, "ws://127.0.0.1:21214/"), mut cmds)
+        apply_msg(mut s3, .ToggleSbBridgeProxyUnmatched, mut cmds)
+        assert tc_config.save_app_config_safe(cfg_p, s3.loaded_config, build_config(s3)) is .Ok(_)
+        let re5 = tc_config.load_app_config_safe(cfg_p)
+        let .Some(tt_rt) = re5.config.platforms.get_view("tiktok") else { assert false; return }
+        assert tt_rt.debug_logging
+        assert tt_rt.effective_tiktok_inbound_mode() == tc_config.GO_TIKTOK_INBOUND_TIKFINITY
+        assert tt_rt.effective_tikfinity_ws_url() == "ws://127.0.0.1:21214/"
+        assert re5.config.bot.streamerbot.bridge_proxy_unmatched
+        let s5 = DesktopState.init_from_config(re5, [], [], [], [])
+        assert s5.sb_bridge_proxy_unmatched
+        assert s5.platforms[tt_idx].debug_logging
+        assert s5.platforms[tt_idx].tiktok_inbound_mode == "tikfinity"
+        assert s5.platforms[tt_idx].tikfinity_ws_url == "ws://127.0.0.1:21214/"
     }
 }
