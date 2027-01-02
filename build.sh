@@ -54,8 +54,8 @@ fi
 
 fetch_dlls() {
     echo "==> Verifying Windows runtime DLLs in $BIN_DIR..."
-    local dml_cache="$SHARED_CACHE_DIR/sherpa-directml-v1.13.8"
-    local dml_url="${SHERPA_DIRECTML_URL:-https://github.com/mrpoundsign/TownCrier/releases/download/sherpa-directml-v1.13.8/sherpa-onnx-v1.13.8-win-x64-directml.zip}"
+    local dml_cache="$SHARED_CACHE_DIR/sherpa-directml-v1.13.8-ort1.24.4"
+    local dml_url="${SHERPA_DIRECTML_URL:-https://github.com/mrpoundsign/TownCrier/releases/download/sherpa-directml-v1.13.8-ort1.24.4/sherpa-onnx-v1.13.8-ort1.24.4-win-x64-directml.zip}"
 
     if [ "${SHERPA_DIRECTML_SKIP:-0}" != "1" ]; then
         if [ ! -f "$dml_cache/DirectML.dll" ] || [ ! -f "$dml_cache/onnxruntime.dll" ] || [ ! -f "$dml_cache/sherpa-onnx-c-api.dll" ]; then

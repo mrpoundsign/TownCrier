@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish sherpa-onnx-v1.13.8-win-x64-directml.zip to release tag sherpa-directml-v1.13.8
+        description: Publish sherpa-onnx-v1.13.8-ort1.24.4-win-x64-directml.zip to release tag sherpa-directml-v1.13.8-ort1.24.4
         required: false
         type: boolean
         default: true
   workflow_call:
     inputs:
       publish_release:
-        description: Publish sherpa-onnx-v1.13.8-win-x64-directml.zip to release tag sherpa-directml-v1.13.8
+        description: Publish sherpa-onnx-v1.13.8-ort1.24.4-win-x64-directml.zip to release tag sherpa-directml-v1.13.8-ort1.24.4
         required: false
         type: boolean
         default: false
@@ -53,6 +53,38 @@ jobs:
             throw "No CMake generator found for Visual Studio major $major ($vsVer)."
           }
           Write-Host "Using CMake generator: $gen (VS $vsVer)"
+
+          # Override sherpa-onnx v1.13.8's legacy DirectML ORT 1.14.1 (max IR v8 / opset 18)
+          # with ORT DirectML 1.24.4 + Microsoft.AI.DirectML 1.15.4 so Supertonic (IR v9 / opset 19)
+          # loads cleanly without aborting inside sherpa-onnx-c-api.dll.
+          $dmlCmakePath = "sherpa-onnx\cmake\onnxruntime-win-x64-directml.cmake"
+          $dmlCmake = Get-Content -Raw $dmlCmakePath
+          $replacements = @(
+            @{
+              Old = 'https://globalcdn.nuget.org/packages/microsoft.ml.onnxruntime.directml.1.14.1.nupkg'
+              New = 'https://globalcdn.nuget.org/packages/microsoft.ml.onnxruntime.directml.1.24.4.nupkg'
+            },
+            @{
+              Old = 'SHA256=c8ae7623385b19cd5de968d0df5383e13b97d1b3a6771c9177eac15b56013a5a'
+              New = 'SHA256=57e9f11b73437bef7a309496135d4c1f96b1a8e9ddba60013fa27bfc1d788681'
+            },
+            @{
+              Old = 'https://www.nuget.org/api/v2/package/Microsoft.AI.DirectML/1.15.0'
+              New = 'https://globalcdn.nuget.org/packages/microsoft.ai.directml.1.15.4.nupkg'
+            },
+            @{
+              Old = 'SHA256=10d175f8e97447712b3680e3ac020bbb8eafdf651332b48f09ffee2eec801c23'
+              New = 'SHA256=4e7cb7ddce8cf837a7a75dc029209b520ca0101470fcdf275c1f49736a3615b9'
+            }
+          )
+          foreach ($r in $replacements) {
+            if (-not $dmlCmake.Contains($r.Old)) {
+              throw "Expected DirectML CMake pin not found in ${dmlCmakePath}: $($r.Old)"
+            }
+            $dmlCmake = $dmlCmake.Replace($r.Old, $r.New)
+          }
+          Set-Content -NoNewline -Path $dmlCmakePath -Value $dmlCmake
+          Write-Host "Patched ${dmlCmakePath} to ORT DirectML 1.24.4 + Microsoft.AI.DirectML 1.15.4"
 
           cmake -S sherpa-onnx -B build `
             -G "$gen" -A x64 `
@@ -113,6 +145,13 @@ jobs:
             Write-Host "Verified OrtSessionOptionsAppendExecutionProvider_DML export in onnxruntime.dll"
           }
 
+          $ortInfo = (Get-Item (Join-Path $stage "onnxruntime.dll")).VersionInfo
+          $ortVer = if ($ortInfo.ProductVersion) { $ortInfo.ProductVersion } else { $ortInfo.FileVersion }
+          Write-Host "onnxruntime.dll ProductVersion=$($ortInfo.ProductVersion) FileVersion=$($ortInfo.FileVersion)"
+          if (-not ($ortVer -like "1.24.4*" -or $ortInfo.FileVersion -like "1.24.4*")) {
+            throw "Expected onnxruntime.dll version 1.24.4*, got ProductVersion='$($ortInfo.ProductVersion)' FileVersion='$($ortInfo.FileVersion)'"
+          }
+
           $sums = @()
           foreach ($f in (Get-ChildItem $stage -Filter "*.dll" | Sort-Object Name)) {
             $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -120,7 +159,7 @@ jobs:
           }
           [System.IO.File]::WriteAllLines((Join-Path $stage "SHA256SUMS.txt"), $sums, [System.Text.UTF8Encoding]::new($false))
 
-          Compress-Archive -Path "$stage\*" -DestinationPath "sherpa-onnx-v1.13.8-win-x64-directml.zip" -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath "sherpa-onnx-v1.13.8-ort1.24.4-win-x64-directml.zip" -Force
           Get-ChildItem $stage
 
       - name: Upload DirectML Artifact
@@ -130,7 +169,7 @@ jobs:
           path: |
             dist-directml/*.dll
             dist-directml/SHA256SUMS.txt
-            sherpa-onnx-v1.13.8-win-x64-directml.zip
+            sherpa-onnx-v1.13.8-ort1.24.4-win-x64-directml.zip
 
       - name: Publish DirectML Runtime Release Asset
         if: ${{ inputs.publish_release }}
@@ -138,8 +177,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          TAG="sherpa-directml-v1.13.8"
+          TAG="sherpa-directml-v1.13.8-ort1.24.4"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "sherpa-onnx v1.13.8 Windows x64 DirectML DLLs" --notes "Automated Windows x64 DirectML runtime DLLs (onnxruntime + DirectML + sherpa-onnx v1.13.8) built on windows-latest." --prerelease
+            gh release create "$TAG" --title "sherpa-onnx v1.13.8 Windows x64 DirectML DLLs (ORT 1.24.4)" --notes "Automated Windows x64 DirectML runtime DLLs (onnxruntime DirectML 1.24.4 + Microsoft.AI.DirectML 1.15.4 + sherpa-onnx v1.13.8) built on windows-latest." --prerelease
           fi
-          gh release upload "$TAG" sherpa-onnx-v1.13.8-win-x64-directml.zip --clobber
+          gh release upload "$TAG" sherpa-onnx-v1.13.8-ort1.24.4-win-x64-directml.zip --clobber
