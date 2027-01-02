@@ -71,6 +71,7 @@ fn chat_msg_base_css() -> str {
 .plat-icon,.badge-icon{display:none;align-items:center;justify-content:center;width:1.15em;height:1.15em;margin-right:5px;margin-top:-0.12em;vertical-align:middle;}
 .plat-icon svg,.badge-icon svg{width:100%;height:100%;display:block;}
 .avatar{display:none;width:1.45em;height:1.45em;border-radius:999px;object-fit:cover;margin-right:6px;margin-top:-0.15em;vertical-align:middle;background:#1e293b;align-items:center;justify-content:center;font-size:0.72em;font-weight:800;border:1px solid rgba(248,250,252,0.25);}
+.emote{height:1.35em;width:auto;vertical-align:middle;margin:0 2px;display:inline-block;}
 .user,.speaker{font-weight:700;color:var(--accent,#38bdf8);margin-right:6px;}
 .status{float:right;font-size:0.78em;color:var(--muted,#94a3b8);margin-left:8px;}
 .trans{display:block;color:var(--trans-color,#bae6fd);font-size:0.9em;margin-top:2px;}
@@ -187,7 +188,32 @@ function applyChatSnapshot(snap){
     }
     if(m.badge){const ep=document.createElement('span');ep.className='ev-pill';ep.textContent=m.badge;line.appendChild(ep);}
     const hasTr=Boolean(m.translated_text&&String(m.translated_text).trim());
-    const t=document.createElement('span');t.className='text';t.textContent=hasTr?m.translated_text:(m.text||'');line.appendChild(t);
+    const t=document.createElement('span');t.className='text';
+    const emList=!hasTr&&Array.isArray(m.emotes)?m.emotes:[];
+    if(emList.length>0&&m.text){
+      const cps=Array.from(String(m.text));
+      const sorted=emList.slice().filter(sp=>sp&&typeof sp.start==='number'&&typeof sp.end==='number'&&sp.end>sp.start).sort((a,b)=>a.start-b.start);
+      let pos=0;
+      for(const sp of sorted){
+        if(sp.start<pos||sp.start>=cps.length)continue;
+        const en=Math.min(sp.end,cps.length);
+        if(sp.start>pos)t.appendChild(document.createTextNode(cps.slice(pos,sp.start).join('')));
+        const rawUrl=String(sp.url||'').trim()||(sp.id&&plat==='twitch'?'https://static-cdn.jtvnw.net/emoticons/v2/'+encodeURIComponent(sp.id)+'/default/dark/1.0':(sp.id&&plat==='kick'?'https://files.kick.com/emotes/'+encodeURIComponent(sp.id)+'/fullsize':''));
+        const nm=String(sp.name||cps.slice(sp.start,en).join(''));
+        if(rawUrl&&/^https:\\/\\//i.test(rawUrl)){
+          const em=document.createElement('img');em.className='emote';em.src=rawUrl;em.alt=nm;em.title=nm;em.referrerPolicy='no-referrer';
+          em.onerror=()=>{em.replaceWith(document.createTextNode(nm));};
+          t.appendChild(em);
+        }else{
+          t.appendChild(document.createTextNode(nm));
+        }
+        pos=en;
+      }
+      if(pos<cps.length)t.appendChild(document.createTextNode(cps.slice(pos).join('')));
+    }else{
+      t.textContent=hasTr?m.translated_text:(m.text||'');
+    }
+    line.appendChild(t);
     if(hasTr&&m.text){const tr=document.createElement('span');tr.className='trans';tr.textContent='🌐 '+m.text;line.appendChild(tr);}
     if(sameAuthor){
       prevCard.appendChild(line);

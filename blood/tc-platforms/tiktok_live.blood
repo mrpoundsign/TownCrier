@@ -17,15 +17,59 @@ pub struct TikTokParsedEvent {
     pub is_gift: bool = false
 }
 
+fn pick_best_avatar_url(urls: [str]) -> str {
+    let best = ""
+    let best_score: i64 = -1
+    for raw in urls {
+        let u = raw.trim()
+        if (u.is_empty()) { continue }
+        let low = std.text.ascii_lower_str(u)
+        if (!low.starts_with("https://") && !low.starts_with("http://")) { continue }
+        let score: i64 = 0
+        if (low.starts_with("https://")) { score += 10 }
+        if (low.contains("1080x1080") || low.contains("1080")) { score += 100 }
+        else if (low.contains("720x720") || low.contains("720")) { score += 80 }
+        else if (low.contains("480x480") || low.contains("480")) { score += 60 }
+        else if (low.contains("300x300") || low.contains("300")) { score += 45 }
+        else if (low.contains("200x200") || low.contains("200")) { score += 35 }
+        else if (low.contains("100x100") || low.contains("100")) { score += 20 }
+        if (low.contains("avatar_larger") || low.contains("large")) { score += 15 }
+        else if (low.contains("avatar_medium") || low.contains("medium")) { score += 8 }
+        if (score > best_score) {
+            best_score = score
+            best = u
+        }
+    }
+    best
+}
+
+fn collect_cursor_urls(arr: std.json.Cursor, mut out: Vec<str>) {
+    for i in 0..16u64 {
+        let u_opt: Option<str> = try { .Some(arr.index(i)?.as_str()?) } catch { _ => .None }
+        match (u_opt) {
+            .Some(u) => if (!u.trim().is_empty()) { out.push(u.trim()) }
+            .None => break
+        }
+    }
+}
+
 fn extract_tiktok_avatar_url(d: std.json.Cursor) -> str {
+    let cands: Vec<str> = []
     let u1 = try { d.field("profilePictureUrl")?.as_str()? } catch { _ => "" }
-    if (!u1.is_empty()) { return u1 }
-    let u2 = try { d.field("user")?.field("profilePicture")?.field("url")?.index(0)?.as_str()? } catch { _ => "" }
-    if (!u2.is_empty()) { return u2 }
-    let u3 = try { d.field("user")?.field("avatarThumb")?.field("urlList")?.index(0)?.as_str()? } catch { _ => "" }
-    if (!u3.is_empty()) { return u3 }
-    let u4 = try { d.field("userDetails")?.field("profilePictureUrls")?.index(0)?.as_str()? } catch { _ => "" }
-    u4
+    if (!u1.trim().is_empty()) { cands.push(u1.trim()) }
+    let a1_opt: Option<std.json.Cursor> = try { .Some(d.field("user")?.field("avatarLarger")?.field("urlList")?) } catch { _ => .None }
+    if (a1_opt is .Some(a1)) { collect_cursor_urls(a1, mut cands) }
+    let a2_opt: Option<std.json.Cursor> = try { .Some(d.field("user")?.field("avatarLarge")?.field("urlList")?) } catch { _ => .None }
+    if (a2_opt is .Some(a2)) { collect_cursor_urls(a2, mut cands) }
+    let a3_opt: Option<std.json.Cursor> = try { .Some(d.field("user")?.field("avatarMedium")?.field("urlList")?) } catch { _ => .None }
+    if (a3_opt is .Some(a3)) { collect_cursor_urls(a3, mut cands) }
+    let a4_opt: Option<std.json.Cursor> = try { .Some(d.field("user")?.field("profilePicture")?.field("url")?) } catch { _ => .None }
+    if (a4_opt is .Some(a4)) { collect_cursor_urls(a4, mut cands) }
+    let a5_opt: Option<std.json.Cursor> = try { .Some(d.field("user")?.field("avatarThumb")?.field("urlList")?) } catch { _ => .None }
+    if (a5_opt is .Some(a5)) { collect_cursor_urls(a5, mut cands) }
+    let a6_opt: Option<std.json.Cursor> = try { .Some(d.field("userDetails")?.field("profilePictureUrls")?) } catch { _ => .None }
+    if (a6_opt is .Some(a6)) { collect_cursor_urls(a6, mut cands) }
+    pick_best_avatar_url(cands.view_of())
 }
 
 pub fn parse_tiktok_bridge_detailed(raw_json: str) -> Option<TikTokParsedEvent> {
@@ -225,4 +269,8 @@ test "tiktok bridge parser decodes chat, likes, and deduplicated gift streaks" {
     let dedup = TikTokGiftDedup {}
     assert dedup.should_emit(p1.ev.user_id, p1.gift_id, p1.repeat_count, p1.repeat_end)
     assert !dedup.should_emit(p1.ev.user_id, p1.gift_id, p1.repeat_count, p1.repeat_end)
+
+    let av_j = "{\"event\":\"gift\",\"data\":{\"msgId\":\"3\",\"userId\":\"u2\",\"uniqueId\":\"hana\",\"nickname\":\"Hana\",\"giftId\":\"5655\",\"giftName\":\"Rose\",\"diamondCount\":1,\"repeatCount\":1,\"repeatEnd\":true,\"user\":{\"avatarThumb\":{\"urlList\":[\"https://p16.tiktokcdn.com/thumb-100x100.jpeg\"]},\"avatarLarger\":{\"urlList\":[\"http://p16.tiktokcdn.com/old-720x720.jpeg\",\"https://p16.tiktokcdn.com/hi-720x720.webp\"]}},\"userDetails\":{\"profilePictureUrls\":[\"https://p16.tiktokcdn.com/small-100x100.webp\"]}}}"
+    let .Some(pav) = parse_tiktok_bridge_detailed(av_j) else { assert false; return }
+    assert pav.ev.avatar_url == "https://p16.tiktokcdn.com/hi-720x720.webp"
 }

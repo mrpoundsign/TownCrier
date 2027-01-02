@@ -1,0 +1,9 @@
+### Added
+- **Shared Avatar & Emote Caches (`blood/tc-desktop`)**: Aligned Blood's avatar and emote cache paths with Go (`%LOCALAPPDATA%\com.github.mrpoundsign.towncrier\cache\avatars` and `%LOCALAPPDATA%\com.github.mrpoundsign.towncrier\emotes`) and added an async disk-backed emote worker (`emote_worker.blood`) with SSRF-checked HTTPS downloads.
+- **Inline Chat Emotes (`blood/tc-chat`, `tc-ws`, `tc-desktop`)**: Added Go-compatible `emotes_json` serialization, rune-indexed message tokenization, `/api/overlay/chat` emote arrays, inline `<img class="emote">` overlay rendering, and GPU texture rendering across Dashboard, Live Views, Search History, and Pop-Out Window.
+- **On-Demand Overlay Avatar Warming (`blood/tc-ws`, `tc-desktop`)**: Added `ServerCmd.WarmAvatar` and `avatar_warm_wait_ms` on `GET /api/overlay/avatar` with `Cache-Control: no-store` on cold misses, plus largest-first HTTPS avatar URL selection for TikTok gifts (`#265`).
+
+### Fixed
+- **Platform Icons & Avatars in Chat Windows (`blood/tc-desktop`)**: Honored `effective_desktop_chat_style()` (`chat_override` and `logging.log_style_json`), rendered `platform_badge_mode` (`icon`, `tag`, `both`, `off`) and circular avatars across Dashboard, Live Views, Search History, and Pop-Out Window, and emitted deduplicated `WarmAvatar` / `WarmEmote` commands on startup and DB loads.
+- **Consecutive Message Grouping (`blood/tc-desktop`)**: Switched desktop grouping fallback to `logging.group_consecutive_messages`, added Go-parity `feed_entry_group_key()`, reset grouping across date separators, kept timestamps visible on continuation rows, hid Service/User cells, and aligned Live Views on a 5-column grid.
+- **Chat View Persistence (`blood/tc-desktop`)**: Set `go_live_logs_dirty = true` on `.SaveLiveLogPreset` and `.DeleteLiveLogPreset` so Chat View edits (such as toggling `show_stt`), creations, and deletions persist to `config.json`.

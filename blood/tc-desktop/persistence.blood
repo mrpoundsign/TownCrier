@@ -192,6 +192,7 @@ pub struct DesktopPersistedConfig {
     pub unified_overlay_height: i64 = 1080
     pub unified_layout_json: str = ""
     pub overlay_chat_tts_style: tc_ws.ChatTTSOverlayStyle = tc_ws.ChatTTSOverlayStyle {}
+    pub log_style: tc_ws.ChatTTSOverlayStyle = tc_ws.ChatTTSOverlayStyle {}
     pub overlay_subtitles_style: tc_ws.SubtitlesOverlayStyle = tc_ws.SubtitlesOverlayStyle {}
     pub plugin_overlay_styles: Map<str, tc_ws.PluginOverlayStyle> = Map.new()
     pub live_log_presets: Vec<tc_ws.LiveLogPreset> = []
@@ -200,6 +201,7 @@ pub struct DesktopPersistedConfig {
     pub overlay_url_host: str = "127.0.0.1"
     pub control_api_enabled: bool = true
     pub log_use_chat_overlay_style: bool = true
+    pub log_group_consecutive_messages: bool = false
     pub sb_ws_enabled: bool = true
     pub sb_ws_out_url: str = "ws://127.0.0.1:8080/"
     pub sb_ws_out_enabled: bool = false
@@ -260,6 +262,16 @@ pub fn config_base_dir() -> str needs { std.sys.Env } {
     "${home_dir()}/.config"
 }
 
+pub fn cache_base_dir() -> str needs { std.sys.Env } {
+    if (std.sys.Env.var("LOCALAPPDATA") is .Some(l)) {
+        if (!l.trim().is_empty()) { return l }
+    }
+    if (std.sys.Env.var("XDG_CACHE_HOME") is .Some(x)) {
+        if (!x.trim().is_empty()) { return x }
+    }
+    "${home_dir()}/.cache"
+}
+
 pub fn data_base_dir() -> str needs { std.sys.Env } {
     if (std.sys.Env.var("LOCALAPPDATA") is .Some(l)) {
         if (!l.trim().is_empty()) { return l }
@@ -287,6 +299,7 @@ pub struct TownCrierPaths {
     pub exports_dir: str
     pub trans_cache_path: str
     pub avatar_cache_dir: str
+    pub emote_cache_dir: str
     pub lock_path: str
     pub isolated: bool = false
 }
@@ -299,13 +312,38 @@ fn trim_trailing_slashes(raw: str) -> str {
     s
 }
 
-pub fn resolve_towncrier_paths_from(default_config_base: str, default_data_base: str, config_dir_override: str) -> TownCrierPaths {
+pub fn resolve_towncrier_paths_full(
+    default_config_base: str,
+    default_data_base: str,
+    default_cache_base: str,
+    config_dir_override: str,
+) -> TownCrierPaths {
     let ov = trim_trailing_slashes(config_dir_override)
     let isolated = !ov.is_empty()
     let base = if (isolated) {
         ov
     } else {
         "${trim_trailing_slashes(default_config_base)}/com.github.mrpoundsign.towncrier"
+    }
+    let cache_root = if (isolated) {
+        "${base}/cache"
+    } else {
+        let cb = trim_trailing_slashes(default_cache_base)
+        if (!cb.is_empty()) {
+            "${cb}/com.github.mrpoundsign.towncrier/cache"
+        } else {
+            "${base}/cache"
+        }
+    }
+    let emote_dir = if (isolated) {
+        "${base}/emotes"
+    } else {
+        let cb = trim_trailing_slashes(default_cache_base)
+        if (!cb.is_empty()) {
+            "${cb}/com.github.mrpoundsign.towncrier/emotes"
+        } else {
+            "${base}/emotes"
+        }
     }
     let legacy_events = if (isolated) {
         ""
@@ -323,15 +361,20 @@ pub fn resolve_towncrier_paths_from(default_config_base: str, default_data_base:
         legacy_events_db_path: legacy_events
         backups_dir: "${base}/backups"
         exports_dir: "${base}/exports"
-        trans_cache_path: "${base}/cache/trans-cache.json"
-        avatar_cache_dir: "${base}/cache/avatars"
+        trans_cache_path: "${cache_root}/trans-cache.json"
+        avatar_cache_dir: "${cache_root}/avatars"
+        emote_cache_dir: emote_dir
         lock_path: "${base}/towncrier-blood.lock"
         isolated: isolated
     }
 }
 
+pub fn resolve_towncrier_paths_from(default_config_base: str, default_data_base: str, config_dir_override: str) -> TownCrierPaths {
+    resolve_towncrier_paths_full(default_config_base, default_data_base, "", config_dir_override)
+}
+
 pub fn resolve_towncrier_paths(config_dir_override: str) -> TownCrierPaths needs { std.sys.Env } {
-    resolve_towncrier_paths_from(config_base_dir(), data_base_dir(), config_dir_override)
+    resolve_towncrier_paths_full(config_base_dir(), data_base_dir(), cache_base_dir(), config_dir_override)
 }
 
 pub fn blood_config_path_env() -> str needs { std.sys.Env } {
@@ -501,6 +544,7 @@ pub fn PersistentDb.append_event(mut pdb: PersistentDb, args: EventInsertArgs) -
         user_name: args.user.clone()
         display_name: args.display_name.clone()
         raw_text: args.text.clone()
+        emotes_json: args.emotes_json.clone()
         translated_text: args.translated_text.clone()
         source_lang: args.source_lang.clone()
         spoken_text: spk
@@ -607,6 +651,7 @@ pub fn event_record_to_feed_entry(rec: tc_eventlog.EventRecord) -> FeedEntry {
         kind: if (is_stt) { "stt" } else { rec.kind.clone() }
         outcome_detail: rec.outcome_detail.clone()
         translated_text: rec.translated_text.clone()
+        emotes_json: rec.emotes_json.clone()
     }
 }
 
@@ -753,6 +798,7 @@ pub struct EventInsertArgs {
     pub display_name: str = ""
     pub user_id: str = ""
     pub channel: str = ""
+    pub emotes_json: str = "[]"
 }
 
 pub fn append_event_to_db(db_path: str, args: EventInsertArgs) -> bool needs { std.sys.Fs } {
@@ -787,6 +833,7 @@ pub fn append_event_to_db(db_path: str, args: EventInsertArgs) -> bool needs { s
         user_name: args.user.clone()
         display_name: args.display_name.clone()
         raw_text: args.text.clone()
+        emotes_json: args.emotes_json.clone()
         translated_text: args.translated_text.clone()
         source_lang: args.source_lang.clone()
         spoken_text: spk

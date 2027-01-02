@@ -1,0 +1,175 @@
+namespace tc_desktop
+
+// Shared disk-backed platform emote cache & async worker mirroring Go internal/ui/emote_cache.go.
+// Reads and writes directly under <UserCacheDir>/com.github.mrpoundsign.towncrier/emotes/<stem>_v2.{png,webp,gif}
+// so Blood reuses Go's cached Twitch/Kick/YouTube emotes immediately.
+
+pub const EMOTE_MAX_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+pub const EMOTE_MAX_PIXELS: u64 = 1080u64 * 1080u64
+pub const EMOTE_MAX_RENDER_H: u32 = 44u32
+pub const EMOTE_MAX_RENDER_W: u32 = 112u32
+pub const EMOTE_FAIL_COOLDOWN_SEC: i64 = 120
+
+fn hex_lower_slice(data: [u8]) -> str {
+    let tbl = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0..data.len() {
+        let b = data[i]
+        out.push_byte(tbl.byte(((b >> 4) & 0x0Fu8).to_u64()))
+        out.push_byte(tbl.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn emote_cache_stem(raw_url: str) -> str {
+    let norm = tc_chat.normalize_twitch_emote_url(raw_url)
+    let digest = std.crypto.sha256(std.bytes.of_str(norm).view_of())
+    hex_lower_slice(digest[0..16])
+}
+
+fn fit_emote_dims(w: u32, h: u32) -> (u32, u32) {
+    if (w == 0u32 || h == 0u32) { return (0u32, 0u32) }
+    if (w <= EMOTE_MAX_RENDER_W && h <= EMOTE_MAX_RENDER_H) {
+        return (w, h)
+    }
+    let scale_h = EMOTE_MAX_RENDER_H.to_f64() / h.to_f64()
+    let scale_w = EMOTE_MAX_RENDER_W.to_f64() / w.to_f64()
+    let sc = if (scale_h < scale_w) { scale_h } else { scale_w }
+    let nw = std.num.max<u32>(1u32, std.f64.round(w.to_f64() * sc).to_u32())
+    let nh = std.num.max<u32>(1u32, std.f64.round(h.to_f64() * sc).to_u32())
+    (nw, nh)
+}
+
+pub fn decode_emote_to_rgba(raw_bytes: [u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let caps = image.Caps { max_pixels: EMOTE_MAX_PIXELS }
+    let img = image.decode(raw_bytes, caps) catch { _ => return .None }
+    if (img.w == 0u32 || img.h == 0u32) { return .None }
+    let (tw, th) = fit_emote_dims(img.w, img.h)
+    let out_img = if (tw != img.w || th != img.h) {
+        image.resize(img, tw, th) catch { _ => img.clone() }
+    } else {
+        img
+    }
+    .Some((out_img.pixels, out_img.w, out_img.h))
+}
+
+fn emote_ext_for_format(fmt: image.Format) -> Option<str> {
+    match (fmt) {
+        .Png => .Some("png")
+        .Gif => .Some("gif")
+        .Webp => .Some("webp")
+        _ => .None
+    }
+}
+
+pub fn load_or_fetch_emote_rgba(
+    cache_dir: str,
+    raw_url: str,
+    mut failed_at: Map<str, i64>,
+    now_s: i64,
+    allow_network: bool,
+) -> Option<(str, Vec<u8>, u32, u32)> needs { std.sys.Fs, http.Client } {
+    let norm = tc_chat.normalize_twitch_emote_url(raw_url)
+    if (norm.is_empty()) { return .None }
+    let stem = emote_cache_stem(norm)
+
+    if (!cache_dir.trim().is_empty()) {
+        let exts: [str; 3] = ["png", "webp", "gif"]
+        for ext in exts {
+            let p = "${cache_dir}/${stem}_v2.${ext}"
+            let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(p)?) } catch { _ => .None }
+            if (bytes_opt is .Some(raw)) {
+                if (raw.len() > 0u64) {
+                    if (decode_emote_to_rgba(raw.view_of()) is .Some((rgba, w, h))) {
+                        return .Some((norm, rgba, w, h))
+                    }
+                }
+            }
+        }
+    }
+
+    if (!allow_network) { return .None }
+    if (failed_at.lookup(stem) is .Some(last_fail)) {
+        if (now_s - last_fail < EMOTE_FAIL_COOLDOWN_SEC) { return .None }
+    }
+    if (!tc_core_utils.is_safe_public_http_url(norm)) {
+        return .None
+    }
+
+    let dl_res = tc_tls.https_get_bytes_checked(norm, EMOTE_MAX_BYTES, 6000, tc_core_utils.is_safe_public_http_url)
+    match (dl_res) {
+        .Ok(resp) => {
+            if (resp.status >= 200 && resp.status < 300 && resp.body.len() > 0u64) {
+                let caps = image.Caps { max_pixels: EMOTE_MAX_PIXELS }
+                if (image.probe(resp.body.view_of(), caps) is .Some(hdr)) {
+                    if (decode_emote_to_rgba(resp.body.view_of()) is .Some((rgba, w, h))) {
+                        if (!cache_dir.trim().is_empty()) {
+                            if (emote_ext_for_format(hdr.format) is .Some(ext)) {
+                                std.sys.Fs.make_dir_all(cache_dir) catch { _ => () }
+                                std.sys.Fs.write("${cache_dir}/${stem}_v2.${ext}", resp.body) catch { _ => () }
+                            }
+                        }
+                        let _ = failed_at.remove(stem)
+                        return .Some((norm, rgba, w, h))
+                    }
+                }
+            }
+            failed_at.insert(stem, now_s)
+            .None
+        }
+        .Err(_) => {
+            failed_at.insert(stem, now_s)
+            .None
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum EmoteWorkerCmd {
+    Warm(str)
+    Shutdown
+}
+
+pub fn run_emote_worker(
+    cache_dir: str,
+    cmd_rx: std.sync.Channel<EmoteWorkerCmd>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let emitted: Set<str> = Set.new()
+    let failed_at: Map<str, i64> = Map.new()
+
+    while (!stop_flag.load(.Relaxed)) {
+        match (cmd_rx.try_recv()) {
+            .Ok(.Shutdown) => break
+            .Ok(.Warm(raw_url)) => {
+                let norm = tc_chat.normalize_twitch_emote_url(raw_url)
+                if (norm.is_empty() || emitted.contains(norm)) { continue }
+                let now_s = std.time.wall_ns() / 1_000_000_000
+                if (load_or_fetch_emote_rgba(cache_dir, norm, mut failed_at, now_s, true) is .Some((k, rgba, w, h))) {
+                    emitted.insert(k.clone())
+                    push_ev(ev_tx, .EmoteReady { url: k, rgba: rgba, w: w, h: h })
+                }
+            }
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(50))
+            .Err(.Closed) => break
+        }
+    }
+}
+
+test "emote_cache_stem normalizes twitch /static/ to /default/ and decodes disk _v2.png" {
+    let s1 = emote_cache_stem("https://static-cdn.jtvnw.net/emoticons/v2/25/static/dark/1.0")
+    let s2 = emote_cache_stem("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0")
+    assert s1.len() == 32u64 && s1 == s2
+
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig { routes: [] }) } {
+        let px: Vec<u8> = Vec.filled(32u64 * 32u64 * 4u64, 0xFFu8)
+        let img = image.Image { w: 32u32, h: 32u32, pixels: px }
+        let png = image.png_encode(img)?
+        std.sys.Fs.make_dir_all("/emotes")?
+        std.sys.Fs.write("/emotes/${s1}_v2.png", png)?
+        let failed: Map<str, i64> = Map.new()
+        let hit = load_or_fetch_emote_rgba("/emotes", "https://static-cdn.jtvnw.net/emoticons/v2/25/static/dark/1.0", mut failed, 1000, false)
+        assert hit is .Some((_, _, 32u32, 32u32))
+    }
+}

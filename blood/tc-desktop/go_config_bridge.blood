@@ -1056,6 +1056,12 @@ pub fn apply_loaded_go_config(mut s: DesktopState, loaded: tc_config.LoadedGoCon
     s.log_group_consecutive_messages = cfg.logging.group_consecutive_messages
     s.session_resume_window_minutes = cfg.logging.session_resume_window_minutes
     s.log_use_chat_overlay_style = cfg.logging.effective_use_chat_overlay_style()
+    let log_style_raw = cfg.logging.log_style_json.trim()
+    if (!log_style_raw.is_empty()) {
+        s.log_style = tc_ws.parse_chat_tts_overlay_style_json(log_style_raw)
+    } else {
+        s.log_style = tc_ws.ChatTTSOverlayStyle {}
+    }
     let llps: Vec<tc_ws.LiveLogPreset> = []
     for gp in cfg.logging.live_logs { llps.push(go_live_log_to_ws(gp)) }
     s.live_log_presets = if (llps.len() == 0u64) { tc_ws.default_live_log_presets() } else { llps }

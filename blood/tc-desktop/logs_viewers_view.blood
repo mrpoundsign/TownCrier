@@ -441,7 +441,120 @@ priv fn log_filter_stepper<Msg>(
     }
 }
 
+pub fn platform_service_col_width(badge_mode: str) -> f32 {
+    let mode = tc_ws.normalize_platform_badge_mode(badge_mode)
+    if (mode == "off") { 2.0 }
+    else if (mode == "icon") { 40.0 }
+    else if (mode == "both") { 112.0 }
+    else { 84.0 }
+}
+
+pub fn platform_service_col_header(badge_mode: str) -> str {
+    let mode = tc_ws.normalize_platform_badge_mode(badge_mode)
+    if (mode == "off") { "" }
+    else if (mode == "icon") { "Svc" }
+    else { "Service" }
+}
+
+pub fn draw_platform_service_cell<Msg>(mut v: ui.View<Msg>, key: str, platform: str, badge_mode: str, icon_sz: f32) {
+    let mode = tc_ws.normalize_platform_badge_mode(badge_mode)
+    if (mode == "off") { return }
+    let pcol = tc_kit.platform_color(platform)
+    if (mode == "icon") {
+        v.row(key, ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.Center)) { mut v =>
+            tc_kit.platform_icon(mut v, "ic", platform, icon_sz, pcol)
+        }
+    } else if (mode == "both") {
+        v.row(key, ui.Box.row(5.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.platform_icon(mut v, "ic", platform, icon_sz, pcol)
+            tc_kit.badge(mut v, "pl", tc_kit.platform_label(platform), pcol, tc_kit.white(), .None, false)
+        }
+    } else {
+        v.row(key, ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.badge(mut v, "pl", tc_kit.platform_label(platform), pcol, tc_kit.white(), .None, false)
+        }
+    }
+}
+
+pub fn feed_entry_group_key(
+    platform: str,
+    user_id: str,
+    user: str,
+    kind: str,
+    is_paid: bool,
+    held: bool,
+    moderated: bool,
+) -> str {
+    if (is_paid || held || moderated) {
+        return ""
+    }
+    let k = std.text.ascii_lower_str(kind.trim())
+    if (!k.is_empty() && k != "message" && k != "chat") {
+        return ""
+    }
+    let plat = std.text.ascii_lower_str(platform.trim())
+    if (plat.is_empty() || plat == "stt") {
+        return ""
+    }
+    let uid = user_id.trim()
+    if (!uid.is_empty()) {
+        return "${plat}:id:${uid}"
+    }
+    let usr = std.text.ascii_lower_str(user.trim())
+    if (!usr.is_empty()) {
+        return "${plat}:u:${usr}"
+    }
+    ""
+}
+
+pub fn draw_message_with_emotes<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    platform: str,
+    text: str,
+    emotes_json: str,
+    emote_textures: Map<str, (ui.ImageId, u32, u32)>,
+    text_st: ui.StyleId,
+) {
+    let em_trim = emotes_json.trim()
+    if (em_trim.is_empty() || em_trim == "[]") {
+        v.text(key, text, text_st)
+        return
+    }
+    let spans = tc_chat.parse_emote_spans_json(em_trim)
+    if (spans.len() == 0u64) {
+        v.text(key, text, text_st)
+        return
+    }
+    let toks = tc_chat.tokenize_message_with_emotes(platform, text, spans.view_of())
+    v.row(key, ui.Box.row(3.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        for ti in 0..toks.len() {
+            let tok = toks[ti]
+            if (!tok.is_emote) {
+                v.text("t_${ti}", tok.text, text_st)
+            } else {
+                let norm_u = tc_chat.normalize_twitch_emote_url(tok.image_url)
+                match (emote_textures.lookup(norm_u)) {
+                    .Some((img_id, iw, ih)) => {
+                        if (!img_id.is_none() && ih > 0u32) {
+                            let disp_h: f32 = 22.0
+                            let disp_w = std.num.clamp<f32>(disp_h * iw.to_f32() / ih.to_f32(), 18.0, 56.0)
+                            v.image("e_${ti}", ui.Size { w: disp_w, h: disp_h }, img_id)
+                        } else {
+                            v.text("ef_${ti}", tok.name, text_st)
+                        }
+                    }
+                    .None => v.text("ef_${ti}", tok.name, text_st)
+                }
+            }
+        }
+    }
+}
+
 fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let chat_st = effective_desktop_chat_style(s)
+    let badge_mode = tc_ws.normalize_platform_badge_mode(chat_st.platform_badge_mode)
+    let show_avatars = chat_st.show_user_avatars
     let body_st = tc_kit.st_body(mut v)
     let muted_st = tc_kit.st_muted(mut v)
     let mono_st = tc_kit.st_mono_muted(mut v)
@@ -473,7 +586,23 @@ fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         let sum_pos = if (!p.summary_position.is_empty()) { p.summary_position.clone() } else { s.chat_overlay_behavior.summary_position.clone() }
         let zoom_pct = if (p.chat_scale > 0) { p.chat_scale } else { 100 }
         let scroll_dn = if (!p.scroll_direction.is_empty()) { p.scroll_direction == "down" } else { s.chat_overlay_behavior.scroll_direction == "down" }
-        let grp_on = if (p.group_messages == "on") { true } else if (p.group_messages == "off") { false } else { s.chat_overlay_behavior.group_messages }
+        let grp_on = if (p.group_messages == "on") { true } else if (p.group_messages == "off") { false } else { s.log_group_consecutive_messages }
+        let tbl_hdr_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(tc_kit.muted()) })
+        let date_hdr_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(tc_kit.white()) })
+        let date_bar_st = v.style(ui.Style {
+            bg: .Some(tc_kit.inset())
+            border_w: 1.0
+            border: .Some(tc_kit.border_subtle())
+            radius: 5.0
+            pad: ui.Insets.xy(10.0, 4.0)
+        })
+        let ll_cols: [ui.GridTrack; 5] = [
+            ui.GridTrack.fixed(72.0)
+            ui.GridTrack.fixed(platform_service_col_width(badge_mode))
+            ui.GridTrack.fixed(220.0)
+            ui.GridTrack.fr(1.0)
+            ui.GridTrack.fixed(92.0)
+        ]
 
         tc_kit.card(mut v, "ll_active", .Fill, .Fill, 8.0, 12.0) { mut v =>
             v.row("ll_hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
@@ -484,7 +613,17 @@ fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 tc_kit.btn(mut v, "ll_pop", "Pop-Out Window", .Primary, .Some(.Layers), false, .LaunchLiveLogPopout(p.id.clone()))
             }
             if (p.show_summary && sum_pos == "top") { draw_live_log_summary_bar(matched.view_of(), mut v) }
-            v.scroll("ll_sc", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+            if (matched.len() > 0u64) {
+                v.grid("ll_cols_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(10.0, 4.0) }, ll_cols) { mut v =>
+                    v.text("c1", "Time", tbl_hdr_st)
+                    v.text("c2", platform_service_col_header(badge_mode), tbl_hdr_st)
+                    v.text("c3", "User", tbl_hdr_st)
+                    v.text("c4", "Message", tbl_hdr_st)
+                    v.text("c5", "TTS Status", tbl_hdr_st)
+                }
+                tc_kit.divider(mut v, "ll_cols_div")
+            }
+            v.scroll("ll_sc", ui.Box.col(2.0).with_w(.Fill).with_h(.Fill)) { mut v =>
                 if (matched.len() == 0u64) {
                     tc_kit.empty_state(
                         mut v,
@@ -495,46 +634,69 @@ fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     )
                 } else {
                     let prev_key = ""
+                    let last_day: i64 = 0
                     let total = matched.len()
                     for idx in 0..total {
                         let ri = if (scroll_dn) { total - 1u64 - idx } else { idx }
                         let r = matched[ri]
+                        let cur_day = format_date_key(r.ts_ms)
+                        if (cur_day > 0 && cur_day != last_day) {
+                            last_day = cur_day
+                            prev_key = ""
+                            v.row("dh_${idx}", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_style(date_bar_st)) { mut v =>
+                                v.text("dt", format_date_heading(r.ts_ms), date_hdr_st)
+                            }
+                        }
                         let is_stt = is_stt_log_entry(r)
-                        let cur_key = "${r.platform}:${r.user}"
-                        let grouped = grp_on && !r.is_paid && !is_stt && prev_key == cur_key
-                        prev_key = if (r.is_paid || is_stt) { "" } else { cur_key }
+                        let eff_plat = if (is_stt) { "stt" } else { r.platform }
+                        let cur_key = if (grp_on) {
+                            feed_entry_group_key(r.platform, r.user_id, r.user, r.kind, r.is_paid, r.held_for_review, r.moderated)
+                        } else {
+                            ""
+                        }
+                        let grouped = grp_on && !cur_key.is_empty() && prev_key == cur_key
+                        prev_key = cur_key
                         let rst = v.style(ui.Style {
                             bg: .Some(if (r.is_paid) { tc_kit.paid_row() } else { tc_kit.surface() })
-                            border_w: 1.0
+                            border_w: if (grouped) { 0.0 } else { 1.0 }
                             border: .Some(if (r.is_paid) { tc_kit.paid_border().with_alpha(0.55) } else { tc_kit.border_subtle() })
-                            radius: 6.0
-                            pad: ui.Insets.xy(10.0, if (grouped) { 3.0 } else { 5.0 })
+                            radius: if (grouped) { 3.0 } else { 6.0 }
+                            pad: ui.Insets.xy(10.0, if (grouped) { 2.5 } else { 5.0 })
                         })
-                        v.row("lm_${idx}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(rst)) { mut v =>
-                            if (is_stt) {
-                                tc_kit.platform_icon(mut v, "stt_ic", "stt", 15.0, tc_kit.platform_color("stt"))
-                                v.text("tm", r.time_str, mono_st)
-                                tc_kit.badge(mut v, "pl", tc_kit.platform_label("stt"), tc_kit.platform_color("stt"), tc_kit.white(), .None, false)
-                            } else if (!grouped) {
-                                if (!r.user.trim().is_empty()) {
-                                    let av_id = s.avatar_textures.lookup(viewer_key(r.platform, r.user)) ?? ui.ImageId.none()
-                                    tc_kit.avatar_or_image(mut v, "av", r.user, 20.0, tc_kit.platform_color(r.platform), av_id)
-                                }
-                                v.text("tm", r.time_str, mono_st)
-                                tc_kit.badge(mut v, "pl", tc_kit.platform_label(r.platform), tc_kit.platform_color(r.platform), tc_kit.white(), .None, false)
-                                if (!r.user.trim().is_empty()) {
-                                    tc_kit.link(mut v, "us", r.user, .OpenModViewerModal { event_id: r.id.clone(), platform: r.platform.clone(), user: r.user.clone(), user_id: r.user_id.clone() })
-                                }
-                            }
-                            if (!is_stt) {
-                                if (r.moderated || r.status == "Moderated") {
-                                    tc_kit.badge(mut v, "modb", "MOD", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
-                                } else if (r.held_for_review || r.status == "Held") {
-                                    tc_kit.badge(mut v, "hldb", "HELD", tc_kit.amber_bg(), tc_kit.amber(), .None, true)
+                        v.grid("lm_${idx}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rst }, ll_cols) { mut v =>
+                            v.text("tm", r.time_str, mono_st)
+                            if (grouped) {
+                                v.row("svc_empty", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
+                                v.row("us_empty", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
+                            } else {
+                                draw_platform_service_cell(mut v, "pl_c", eff_plat, badge_mode, 16.0)
+                                if (is_stt) {
+                                    v.row("us_empty", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
+                                } else {
+                                    v.row("us_c", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                        if (show_avatars && !r.user.trim().is_empty()) {
+                                            let av_id = s.avatar_textures.lookup(viewer_key(r.platform, r.user)) ?? ui.ImageId.none()
+                                            tc_kit.avatar_or_image(mut v, "av", r.user, 20.0, tc_kit.platform_color(r.platform), av_id)
+                                        }
+                                        if (!r.user.trim().is_empty()) {
+                                            tc_kit.link(mut v, "us", truncate_username(r.user, 22u64), .OpenModViewerModal { event_id: r.id.clone(), platform: r.platform.clone(), user: r.user.clone(), user_id: r.user_id.clone() })
+                                        }
+                                    }
                                 }
                             }
                             v.col("tx_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                                v.text("tx", r.text, body_st)
+                                v.row("tx_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    if (!is_stt) {
+                                        if (r.moderated || r.status == "Moderated") {
+                                            tc_kit.badge(mut v, "modb", "MOD", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
+                                        } else if (r.held_for_review || r.status == "Held") {
+                                            tc_kit.badge(mut v, "hldb", "HELD", tc_kit.amber_bg(), tc_kit.amber(), .None, true)
+                                        } else if (!r.badge.trim().is_empty()) {
+                                            tc_kit.badge(mut v, "bd", r.badge.trim(), tc_kit.inset(), if (r.is_paid) { tc_kit.green_bright() } else { tc_kit.sky() }, .Some(tc_kit.border_strong()), false)
+                                        }
+                                    }
+                                    draw_message_with_emotes(mut v, "tx", r.platform, r.text, r.emotes_json, s.emote_textures, body_st)
+                                }
                                 let tr = r.translated_text.trim()
                                 if (!tr.is_empty()) {
                                     v.row("tr_r", ui.Box.row(5.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
@@ -543,8 +705,8 @@ fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                     }
                                 }
                             }
-                            if (is_stt && !r.outcome_detail.trim().is_empty()) {
-                                v.text("stt_det", r.outcome_detail.trim(), muted_st)
+                            v.row("st_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>
+                                draw_tts_status_cell(mut v, "st", r.status, r.moderated, r.held_for_review, r.outcome_detail, is_stt, false)
                             }
                         }
                     }
@@ -780,10 +942,13 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         draw_alert_summary_bar("log_sum_bar", eff_summary, mut v)
     }
 
+    let chat_st = effective_desktop_chat_style(s)
+    let badge_mode = tc_ws.normalize_platform_badge_mode(chat_st.platform_badge_mode)
+    let show_avatars = chat_st.show_user_avatars
     let log_cols: [ui.GridTrack; 5] = [
         ui.GridTrack.fixed(76.0)
-        ui.GridTrack.fixed(86.0)
-        ui.GridTrack.fixed(220.0)
+        ui.GridTrack.fixed(platform_service_col_width(badge_mode))
+        ui.GridTrack.fixed(228.0)
         ui.GridTrack.fr(1.0)
         ui.GridTrack.fixed(108.0)
     ]
@@ -800,7 +965,7 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         } else {
             v.grid("lg_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(10.0, 4.0) }, log_cols) { mut v =>
                 v.text("c1", "Time", tbl_hdr_st)
-                v.text("c2", "Service", tbl_hdr_st)
+                v.text("c2", platform_service_col_header(badge_mode), tbl_hdr_st)
                 v.text("c3", "User", tbl_hdr_st)
                 v.text("c4", "Message", tbl_hdr_st)
                 v.text("c5", "TTS Status", tbl_hdr_st)
@@ -822,28 +987,58 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             })
             let max_show = std.num.min<u64>(rows.len(), 100u64)
             let last_day: i64 = 0
-            v.scroll("log_sc", ui.Box.col(3.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+            let prev_key = ""
+            let grp_on = s.log_group_consecutive_messages
+            v.scroll("log_sc", ui.Box.col(2.0).with_w(.Fill).with_h(.Fill)) { mut v =>
                 for i in 0..max_show {
                     let r = rows[i]
                     let cur_day = format_date_key(r.ts_ms)
                     if (cur_day > 0 && cur_day != last_day) {
                         last_day = cur_day
+                        prev_key = ""
                         v.row("dh_${i}", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_style(date_bar_st)) { mut v =>
                             v.text("dt", format_date_heading(r.ts_ms), date_hdr_st)
                         }
                     }
                     let is_stt = is_stt_log_entry(r)
                     let eff_plat = if (is_stt) { "stt" } else { r.platform }
-                    let rst = if (r.is_paid) { paid_st } else { norm_st }
+                    let cur_key = if (grp_on) {
+                        feed_entry_group_key(r.platform, r.user_id, r.user, r.kind, r.is_paid, r.held_for_review, r.moderated)
+                    } else {
+                        ""
+                    }
+                    let grouped = grp_on && !cur_key.is_empty() && prev_key == cur_key
+                    prev_key = cur_key
+                    let rst = if (r.is_paid) {
+                        paid_st
+                    } else if (grouped) {
+                        v.style(ui.Style {
+                            bg: .Some(tc_kit.surface())
+                            border_w: 0.0
+                            radius: 3.0
+                            pad: ui.Insets.xy(10.0, 2.5)
+                        })
+                    } else {
+                        norm_st
+                    }
                     v.grid("lr_${i}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: rst }, log_cols) { mut v =>
                         v.text("tm", r.time_str, mono_st)
-                        v.row("pl_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.badge(mut v, "pl", tc_kit.platform_label(eff_plat), tc_kit.platform_color(eff_plat), tc_kit.white(), .None, false)
-                        }
-                        if (is_stt) {
+                        if (grouped) {
+                            v.row("pl_empty", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
                             v.row("usr_empty", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
                         } else {
-                            tc_kit.link(mut v, "usr", truncate_username(r.user, 25u64), .OpenModViewerModal { event_id: r.id.clone(), platform: r.platform.clone(), user: r.user.clone(), user_id: r.user_id.clone() })
+                            draw_platform_service_cell(mut v, "pl_c", eff_plat, badge_mode, 16.0)
+                            if (is_stt) {
+                                v.row("usr_empty", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
+                            } else {
+                                v.row("usr_c", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    if (show_avatars && !r.user.trim().is_empty()) {
+                                        let av_id = s.avatar_textures.lookup(viewer_key(r.platform, r.user)) ?? ui.ImageId.none()
+                                        tc_kit.avatar_or_image(mut v, "av", r.user, 20.0, tc_kit.platform_color(r.platform), av_id)
+                                    }
+                                    tc_kit.link(mut v, "usr", truncate_username(r.user, 22u64), .OpenModViewerModal { event_id: r.id.clone(), platform: r.platform.clone(), user: r.user.clone(), user_id: r.user_id.clone() })
+                                }
+                            }
                         }
                         v.col("msg_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
                             v.row("msg_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
@@ -855,7 +1050,7 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                     }
                                     tc_kit.badge(mut v, "bd", r.badge.trim(), bbg, bfg, bbd, false)
                                 }
-                                v.text("msg", r.text, if (r.is_paid) { dark_body_st } else { body_st })
+                                draw_message_with_emotes(mut v, "msg", r.platform, r.text, r.emotes_json, s.emote_textures, if (r.is_paid) { dark_body_st } else { body_st })
                             }
                             let tr = r.translated_text.trim()
                             if (!tr.is_empty()) {

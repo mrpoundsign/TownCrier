@@ -1059,6 +1059,8 @@ pub fn new_docshots_popout_state(s: DesktopState) -> PopoutState {
     }
     PopoutState {
         preset: preset
+        chat_style: effective_desktop_chat_style(s)
+        group_consecutive_messages: s.log_group_consecutive_messages
         entries: entries
         summary: OverlaySummaryResp { total_bits: 500, total_diamonds: 5, total_subs: 1, total_follows: 1 }
         server_port: 8765u16

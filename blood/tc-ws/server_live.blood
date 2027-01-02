@@ -16,12 +16,14 @@ namespace tc_ws
 pub struct OverlayFeedItem {
     pub platform: str
     pub user: str
+    pub user_id: str = ""
     pub text: str
     pub is_paid: bool = false
     pub event_kind: str = "chat"
     pub translated_text: str = ""
     pub user_color: str = ""
     pub avatar_url: str = ""
+    pub emotes_json: str = "[]"
     pub id: str = ""
     pub time_str: str = ""
     pub status: str = ""
@@ -105,6 +107,7 @@ pub struct LiveServerState {
     pub live_log_presets: Vec<LiveLogPreset> = default_live_log_presets()
     pub last_like_user: str = ""
     pub last_like_count: i64 = 0
+    pub avatar_warm_wait_ms: i64 = 0
 }
 
 @derive(Eq, Show)
@@ -118,6 +121,7 @@ pub enum ServerCmd {
     TriggerAction(str)
     PluginOverlayAction { plugin_uuid: str, widget_id: str, action_key: str, values_json: str }
     TriggerPluginAction { plugin_uuid: str, action_id: str, args_json: str }
+    WarmAvatar { platform: str, channel: str, user: str }
 }
 
 @derive(std.Json, Eq, Show)
@@ -928,7 +932,9 @@ fn feed_to_json(items: [OverlayFeedItem]) -> str {
         emitted += 1u64
         let paid = if (it.is_paid) { "true" } else { "false" }
         let isb = if (it.is_bot) { "true" } else { "false" }
-        out.push_str("{\"id\":\"${json_escape_simple(it.id)}\",\"time_str\":\"${json_escape_simple(it.time_str)}\",\"status\":\"${json_escape_simple(it.status)}\",\"is_bot\":${isb},\"platform\":\"${json_escape_simple(it.platform)}\",\"channel\":\"${json_escape_simple(it.channel)}\",\"user\":\"${json_escape_simple(it.user)}\",\"text\":\"${json_escape_simple(it.text)}\",\"is_paid\":${paid},\"event_kind\":\"${json_escape_simple(it.event_kind)}\",\"translated_text\":\"${json_escape_simple(it.translated_text)}\",\"user_color\":\"${json_escape_simple(it.user_color)}\",\"avatar_url\":\"${json_escape_simple(it.avatar_url)}\",\"badge\":\"${json_escape_simple(it.badge)}\",\"ts_ms\":${it.ts_ms}}")
+        let em_raw = it.emotes_json.trim()
+        let em_arr = if (em_raw.starts_with("[") && em_raw.ends_with("]")) { em_raw } else { "[]" }
+        out.push_str("{\"id\":\"${json_escape_simple(it.id)}\",\"time_str\":\"${json_escape_simple(it.time_str)}\",\"status\":\"${json_escape_simple(it.status)}\",\"is_bot\":${isb},\"platform\":\"${json_escape_simple(it.platform)}\",\"channel\":\"${json_escape_simple(it.channel)}\",\"user\":\"${json_escape_simple(it.user)}\",\"user_id\":\"${json_escape_simple(it.user_id)}\",\"text\":\"${json_escape_simple(it.text)}\",\"is_paid\":${paid},\"event_kind\":\"${json_escape_simple(it.event_kind)}\",\"translated_text\":\"${json_escape_simple(it.translated_text)}\",\"user_color\":\"${json_escape_simple(it.user_color)}\",\"avatar_url\":\"${json_escape_simple(it.avatar_url)}\",\"emotes_json\":\"${json_escape_simple(em_arr)}\",\"emotes\":${em_arr},\"badge\":\"${json_escape_simple(it.badge)}\",\"ts_ms\":${it.ts_ms}}")
     }
     out.push_byte(']')
     out.to_str() ?? "[]"
@@ -1705,25 +1711,44 @@ fn accept_http_client(
             format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, html_body)
         }
     } else if (req.method == "GET" && req.path == "/api/overlay/avatar") {
-        let allowed = std.sync.Shared.with_mutex(shared) { mut st =>
+        let (allowed, warm_wait_ms) = std.sync.Shared.with_mutex(shared) { mut st =>
             let (ok, _vq, _mb, _ep) = check_overlay_read_auth_state(st, req, now_unix)
-            ok
+            (ok, st.avatar_warm_wait_ms)
         }
         if (!allowed) {
             format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
         } else {
             let plat = parse_query_param(req.query, "platform")
+            let ch = parse_query_param(req.query, "channel")
             let usr = parse_query_param(req.query, "user")
             let sz = parse_query_param(req.query, "size")
             if (!is_supported_avatar_platform(plat) || usr.trim().is_empty()) {
-                format_http_response("404 Not Found", "text/plain; charset=utf-8", "Cache-Control: private, max-age=30", "avatar not found")
+                format_http_response("404 Not Found", "text/plain; charset=utf-8", "Cache-Control: no-store", "avatar not found")
             } else {
-                let hit_opt: Option<CachedAvatar> = std.sync.Shared.with_mutex(avatar_store) { mut avs =>
-                    let (found, _need_ref) = avs.peek_cached(plat, usr, sz, now_unix)
-                    found
+                let (hit_opt, need_ref) = std.sync.Shared.with_mutex(avatar_store) { mut avs =>
+                    avs.peek_cached(plat, usr, sz, now_unix)
+                }
+                if (hit_opt is .None) {
+                    let _ = cmd_tx.try_send(.WarmAvatar { platform: plat.clone(), channel: ch.clone(), user: usr.clone() })
+                    if (warm_wait_ms > 0) {
+                        let waited: i64 = 0
+                        while (waited < warm_wait_ms) {
+                            std.sys.Clock.sleep(std.time.millis(50))
+                            waited += 50
+                            let (retry_hit, _rr) = std.sync.Shared.with_mutex(avatar_store) { mut avs =>
+                                avs.peek_cached(plat, usr, sz, wall_unix_sec())
+                            }
+                            if (retry_hit is .Some(_)) {
+                                hit_opt = retry_hit
+                                break
+                            }
+                        }
+                    }
+                } else if (need_ref) {
+                    let _ = cmd_tx.try_send(.WarmAvatar { platform: plat.clone(), channel: ch.clone(), user: usr.clone() })
                 }
                 match (hit_opt) {
-                    .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", "Cache-Control: private, max-age=30", "avatar not found")
+                    .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", "Cache-Control: no-store", "avatar not found")
                     .Some(entry) => {
                         if (!entry.etag.is_empty() && etag_matches(req.if_none_match, entry.etag)) {
                             format_http_response("304 Not Modified", entry.content_type, "ETag: ${entry.etag}\r\nCache-Control: private, max-age=300", "")
@@ -3038,7 +3063,12 @@ test "live control server: encrypted overlay cookie, /api/overlay/avatar ETag/30
             let av_304 = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: tc_overlay_token=${cookie_val}\r\nIf-None-Match: ${th_e.etag}\r\n\r\n")
             assert av_304.contains("304 Not Modified")
             let av_404 = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=nobody&size=thumb HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: tc_overlay_token=${cookie_val}\r\n\r\n")
-            assert av_404.contains("404 Not Found")
+            assert av_404.contains("404 Not Found") && av_404.contains("no-store")
+            let saw_warm_cmd = match (ch.try_recv()) {
+                .Ok(.WarmAvatar { platform: "twitch", user: "nobody", .. }) => true
+                _ => false
+            }
+            assert saw_warm_cmd
 
             // 3. Raw plaintext token cookie is rejected when cookie_key is active
             let raw_bad = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: tc_overlay_token=tok-enc-1\r\n\r\n")

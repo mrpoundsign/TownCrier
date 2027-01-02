@@ -148,6 +148,19 @@ test "wave 2: Go-compatible paths, isolated --config-dir, and clean blood-events
         assert iso_p.lock_path == "/tmp/iso-profile/towncrier-blood.lock"
         assert iso_p.legacy_events_db_path.is_empty()
 
+        // Production cache base aligns with Go StoreCacheDir (LOCALAPPDATA / XDG_CACHE_HOME / ~/.cache)
+        let linux_p = resolve_towncrier_paths_full("/home/u/.config", "/home/u/.local/share", "/home/u/.cache", "")
+        assert linux_p.avatar_cache_dir == "/home/u/.cache/com.github.mrpoundsign.towncrier/cache/avatars"
+        assert linux_p.emote_cache_dir == "/home/u/.cache/com.github.mrpoundsign.towncrier/emotes"
+        assert linux_p.trans_cache_path == "/home/u/.cache/com.github.mrpoundsign.towncrier/cache/trans-cache.json"
+        let win_p = resolve_towncrier_paths_full("C:/Users/u/AppData/Roaming", "C:/Users/u/AppData/Local", "C:/Users/u/AppData/Local", "")
+        assert win_p.avatar_cache_dir == "C:/Users/u/AppData/Local/com.github.mrpoundsign.towncrier/cache/avatars"
+        assert win_p.emote_cache_dir == "C:/Users/u/AppData/Local/com.github.mrpoundsign.towncrier/emotes"
+        let iso_cache = resolve_towncrier_paths_full("/home/u/.config", "/home/u/.local/share", "/home/u/.cache", "/tmp/iso-profile")
+        assert iso_cache.avatar_cache_dir == "/tmp/iso-profile/cache/avatars"
+        assert iso_cache.emote_cache_dir == "/tmp/iso-profile/emotes"
+        assert iso_cache.trans_cache_path == "/tmp/iso-profile/cache/trans-cache.json"
+
         // New blood-events.db MUST NOT create legacy viewers, bot_vars, or plugin_kv tables
         let .Ok(pdb) = PersistentDb.open(iso_p.events_db_path, 1_700_000_000_000) else {
             assert false
@@ -684,4 +697,75 @@ test "global event alerts override round-trip, legacy Go detection, and Go confi
     let encoded_without = tc_config.encode_go_config_merged(without_gn, .Some(encoded_with), false)
     let decoded_after = tc_config.decode_go_config_lossless(encoded_without)
     assert decoded_after is .Ok(l) && !(l.config.global_notifications.contains_str("follow"))
+}
+
+test "live log preset edit, create, and delete persist show_stt=false across save and reload" {
+    provide { std.sys.MemFs } {
+        let cfg_p = "/iso/config.json"
+        let orig_json = """
+{
+  "version": 2,
+  "logging": {
+    "enabled": true,
+    "live_logs": [
+      {
+        "id": "chat-main",
+        "name": "Chat Overlay",
+        "session_mode": "latest",
+        "show_stt": true,
+        "hide_bots": true
+      }
+    ]
+  }
+}
+"""
+        std.sys.Fs.make_dir_all("/iso")?
+        std.sys.write_text(cfg_p, orig_json)?
+
+        let loaded = tc_config.load_go_config_safe(cfg_p)
+        assert loaded.load_error is .None
+        assert loaded.config.logging.live_logs.len() == 1u64
+        assert loaded.config.logging.live_logs[0].show_stt
+
+        let s = DesktopState.live_init_go(loaded, [], [], [], [])
+        let cmds = ui.Cmds.new<DesktopMsg>()
+        assert !s.go_live_logs_dirty
+
+        // 1. Toggle show_stt off on existing preset and save
+        apply_msg(mut s, .OpenEditLiveLogPreset(0u64), mut cmds)
+        apply_msg(mut s, .ToggleLlpBool("show_stt"), mut cmds)
+        apply_msg(mut s, .SaveLiveLogPreset, mut cmds)
+        assert s.go_live_logs_dirty
+        let saved1 = tc_config.save_go_config_safe(cfg_p, s.loaded_go_config, build_go_config(s))
+        assert saved1 is .Ok(_)
+
+        let re1 = tc_config.load_go_config_safe(cfg_p)
+        assert re1.load_error is .None
+        assert re1.config.logging.live_logs.len() == 1u64
+        assert !re1.config.logging.live_logs[0].show_stt
+
+        // 2. Create a new preset and verify persistence across reload
+        let s2 = DesktopState.live_init_go(re1, [], [], [], [])
+        apply_msg(mut s2, .OpenNewLiveLogPreset, mut cmds)
+        apply_msg(mut s2, .SetLlpField { field: "name", val: "Alerts Only" }, mut cmds)
+        apply_msg(mut s2, .SaveLiveLogPreset, mut cmds)
+        assert s2.go_live_logs_dirty
+        let saved2 = tc_config.save_go_config_safe(cfg_p, s2.loaded_go_config, build_go_config(s2))
+        assert saved2 is .Ok(_)
+
+        let re2 = tc_config.load_go_config_safe(cfg_p)
+        assert re2.config.logging.live_logs.len() == 2u64
+        assert re2.config.logging.live_logs[1].name == "Alerts Only"
+
+        // 3. Delete the second preset and verify persistence across reload
+        let s3 = DesktopState.live_init_go(re2, [], [], [], [])
+        apply_msg(mut s3, .DeleteLiveLogPreset(1u64), mut cmds)
+        assert s3.go_live_logs_dirty
+        assert tc_config.save_go_config_safe(cfg_p, s3.loaded_go_config, build_go_config(s3)) is .Ok(_)
+
+        let re3 = tc_config.load_go_config_safe(cfg_p)
+        assert re3.config.logging.live_logs.len() == 1u64
+        assert re3.config.logging.live_logs[0].id == "chat-main"
+        assert !re3.config.logging.live_logs[0].show_stt
+    }
 }

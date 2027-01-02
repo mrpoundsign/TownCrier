@@ -184,6 +184,7 @@ pub struct FeedEntry {
     pub kind: str = ""
     pub outcome_detail: str = ""
     pub translated_text: str = ""
+    pub emotes_json: str = "[]"
 }
 
 @derive(Eq, Show)
@@ -202,6 +203,93 @@ pub struct ViewerRow {
     pub go_key: str = ""
     pub go_platform: str = ""
     pub go_accounts: Vec<tc_config.GoViewerAccount> = []
+}
+
+pub fn effective_desktop_chat_style(s: DesktopState) -> tc_ws.ChatTTSOverlayStyle {
+    if (s.log_use_chat_overlay_style) {
+        s.overlay_chat_tts_style.effective_chat_style()
+    } else {
+        s.log_style.clone()
+    }
+}
+
+fn enqueue_avatar_warm_for_row(mut s: DesktopState, platform: str, user: str, live_url: str) {
+    if (!s.is_live || !tc_ws.is_supported_avatar_platform(platform) || user.trim().is_empty()) {
+        return
+    }
+    let vkey = viewer_key(platform, user)
+    let has_url = !live_url.trim().is_empty()
+    if (!s.avatar_textures.contains(vkey) && (!s.warmed_avatar_keys.contains(vkey) || has_url)) {
+        s.warmed_avatar_keys.insert(vkey)
+        let ch_hint = if (find_platform_idx(s, platform) is .Some(pi)) { s.platforms[pi].channel.clone() } else { "" }
+        emit_cmd(mut s, .WarmAvatar { platform: platform.clone(), channel: ch_hint, user: user.clone(), live_url: live_url.clone() })
+    }
+}
+
+pub fn enqueue_avatar_warms_for_feed(mut s: DesktopState, rows: [FeedEntry]) {
+    if (!s.is_live) { return }
+    let queued: u64 = 0u64
+    for r in rows {
+        if (queued >= 120u64) { break }
+        if (!tc_ws.is_supported_avatar_platform(r.platform) || r.user.trim().is_empty()) { continue }
+        let vkey = viewer_key(r.platform, r.user)
+        let has_url = !r.avatar_url.trim().is_empty()
+        if (!s.avatar_textures.contains(vkey) && (!s.warmed_avatar_keys.contains(vkey) || has_url)) {
+            enqueue_avatar_warm_for_row(mut s, r.platform, r.user, r.avatar_url)
+            queued += 1u64
+        }
+    }
+}
+
+pub fn enqueue_avatar_warms_for_viewers(mut s: DesktopState, rows: [ViewerRow]) {
+    if (!s.is_live) { return }
+    let queued: u64 = 0u64
+    for vw in rows {
+        if (queued >= 120u64) { break }
+        if (!tc_ws.is_supported_avatar_platform(vw.platform) || vw.user.trim().is_empty()) { continue }
+        let vkey = viewer_key(vw.platform, vw.user)
+        let has_url = !vw.avatar_url.trim().is_empty()
+        if (!s.avatar_textures.contains(vkey) && (!s.warmed_avatar_keys.contains(vkey) || has_url)) {
+            enqueue_avatar_warm_for_row(mut s, vw.platform, vw.user, vw.avatar_url)
+            queued += 1u64
+        }
+    }
+}
+
+pub fn enqueue_emote_warms_for_row(mut s: DesktopState, platform: str, emotes_json: str) {
+    if (!s.is_live) { return }
+    let t = emotes_json.trim()
+    if (t.is_empty() || t == "[]") { return }
+    let spans = tc_chat.parse_emote_spans_json(t)
+    for sp in spans {
+        let norm = tc_chat.normalize_twitch_emote_url(sp.image_url(platform))
+        if (norm.is_empty()) { continue }
+        if (!s.emote_textures.contains(norm) && !s.warmed_emote_urls.contains(norm)) {
+            s.warmed_emote_urls.insert(norm.clone())
+            emit_cmd(mut s, .WarmEmote(norm))
+        }
+    }
+}
+
+pub fn enqueue_emote_warms_for_feed(mut s: DesktopState, rows: [FeedEntry]) {
+    if (!s.is_live) { return }
+    let queued: u64 = 0u64
+    for r in rows {
+        if (queued >= 120u64) { break }
+        let t = r.emotes_json.trim()
+        if (t.is_empty() || t == "[]") { continue }
+        let spans = tc_chat.parse_emote_spans_json(t)
+        for sp in spans {
+            if (queued >= 120u64) { break }
+            let norm = tc_chat.normalize_twitch_emote_url(sp.image_url(r.platform))
+            if (norm.is_empty()) { continue }
+            if (!s.emote_textures.contains(norm) && !s.warmed_emote_urls.contains(norm)) {
+                s.warmed_emote_urls.insert(norm.clone())
+                emit_cmd(mut s, .WarmEmote(norm))
+                queued += 1u64
+            }
+        }
+    }
 }
 
 pub fn viewer_key(platform: str, user: str) -> str {
@@ -1394,6 +1482,7 @@ pub struct DesktopState {
     pub live_log_presets: Vec<tc_ws.LiveLogPreset> = tc_ws.default_live_log_presets()
     pub active_live_log_id: str = ""
     pub log_use_chat_overlay_style: bool = true
+    pub log_style: tc_ws.ChatTTSOverlayStyle = tc_ws.ChatTTSOverlayStyle {}
     pub chat_overlay_behavior: tc_ws.ChatOverlayBehavior = tc_ws.ChatOverlayBehavior {}
     pub server_bind_host: str = "127.0.0.1"
     pub server_port_input: str = "8765"
@@ -1419,6 +1508,10 @@ pub struct DesktopState {
     pub last_like_user: str = ""
     pub last_like_count: i64 = 0
     pub avatar_textures: Map<str, ui.ImageId> = Map.new()
+    pub warmed_avatar_keys: Set<str> = Set.new()
+    pub emote_textures: Map<str, (ui.ImageId, u32, u32)> = Map.new()
+    pub pending_emote_uploads: Vec<(str, Vec<u8>, u32, u32)> = []
+    pub warmed_emote_urls: Set<str> = Set.new()
     pub pending_avatar_uploads: Vec<(str, Vec<u8>)> = []
     pub pending_avatar_clear: bool = false
     pub plugin_image_textures: Map<str, (ui.ImageId, u32, u32, str)> = Map.new()
@@ -1801,6 +1894,7 @@ pub fn feed_entry_to_overlay_item(r: FeedEntry) -> tc_ws.OverlayFeedItem {
         time_str: r.time_str.clone()
         platform: r.platform.clone()
         user: r.user.clone()
+        user_id: r.user_id.clone()
         text: r.text.clone()
         is_paid: r.is_paid
         event_kind: ek
@@ -1809,6 +1903,7 @@ pub fn feed_entry_to_overlay_item(r: FeedEntry) -> tc_ws.OverlayFeedItem {
         is_bot: is_bot
         avatar_url: av_u
         user_color: r.user_color.clone()
+        emotes_json: r.emotes_json.clone()
         held_for_review: r.held_for_review || st_low == "held"
         moderated: r.moderated || st_low == "moderated"
         badge: r.badge.clone()
@@ -2143,6 +2238,13 @@ pub fn drain_speech_queue(mut s: DesktopState, now_ms: i64) {
     s.speech_in_flight = true
     s.speech_in_flight_ticks = 0
     s.session.ws_state.queue_depth = s.session.queue.depth().to_i64()
+    let em_j = "[]"
+    for fr in s.feed {
+        if (fr.id == item.id) {
+            em_j = fr.emotes_json.clone()
+            break
+        }
+    }
     emit_cmd(mut s, .Speak {
         id: item.id.clone()
         platform: if (item.platform.is_empty()) { "twitch" } else { item.platform.clone() }
@@ -2158,6 +2260,7 @@ pub fn drain_speech_queue(mut s: DesktopState, now_ms: i64) {
         is_paid: item.is_paid_event
         auto_translate: s.trans_enabled
         log_event: s.log_enabled
+        emotes_json: em_j
     })
 }
 
@@ -3382,6 +3485,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
     let av_url = ev.avatar_url.clone()
     let ucol = ev.user_color.clone()
     let is_held = ev.held_for_review
+    let em_json = tc_chat.marshal_emote_spans_json(ev.emote_spans.view_of())
 
     // Handle synthetic moderation events emitted from Twitch CLEARMSG/CLEARCHAT
     if (ev.moderated) {
@@ -3432,11 +3536,13 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         return
     }
 
-    // Queue non-blocking local avatar cache warm for supported platforms.
+    // Queue non-blocking local avatar & emote cache warms for supported platforms.
     if (s.is_live && tc_ws.is_supported_avatar_platform(plat) && !user.trim().is_empty()) {
+        s.warmed_avatar_keys.insert(viewer_key(plat, user))
         let ch_hint = if (find_platform_idx(s, plat) is .Some(pi)) { s.platforms[pi].channel.clone() } else { "" }
         emit_cmd(mut s, .WarmAvatar { platform: plat.clone(), channel: ch_hint, user: user.clone(), live_url: av_url.clone() })
     }
+    enqueue_emote_warms_for_row(mut s, plat, em_json)
 
     // TikTok Likes mode via TikTokLikeTracker: always track live counter/ticker, then 0=Off / 1=Ticker / 2=Feed
     if (ev.kind == .Like) {
@@ -3725,7 +3831,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
     let new_entry = FeedEntry {
         id: eid, time_str: time_str.clone(), platform: plat
         user: user, user_id: uid, text: txt, badge: badge.clone(), voice: voice_disp, is_paid: paid, status: st
-        avatar_url: av_url, user_color: ucol, held_for_review: is_held, ts_ms: now_ms
+        avatar_url: av_url, user_color: ucol, held_for_review: is_held, ts_ms: now_ms, emotes_json: em_json
     }
     let next_feed: Vec<FeedEntry> = [new_entry.clone()]
     for row in s.feed { next_feed.push(row.clone()) }
@@ -4190,6 +4296,8 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         }
         .LogsReloaded(rows) => {
             s.feed = rows
+            enqueue_avatar_warms_for_feed(mut s, s.feed.view_of())
+            enqueue_emote_warms_for_feed(mut s, s.feed.view_of())
         }
         .LogsPageLoaded { rows, total, offset, summary } => {
             s.log_rows = rows
@@ -4197,12 +4305,16 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             s.log_total_rows = total
             s.log_page_offset = offset
             s.log_summary = summary
+            enqueue_avatar_warms_for_feed(mut s, s.log_rows.view_of())
+            enqueue_emote_warms_for_feed(mut s, s.log_rows.view_of())
         }
         .LiveLogRowsLoaded { preset_id, rows, summary } => {
             if (s.active_live_log_id == preset_id) {
                 s.live_log_rows = rows
                 s.live_log_rows_loaded = true
                 s.live_log_summary = summary
+                enqueue_avatar_warms_for_feed(mut s, s.live_log_rows.view_of())
+                enqueue_emote_warms_for_feed(mut s, s.live_log_rows.view_of())
             }
         }
         .DbBackupResult { ok, detail } => {
@@ -4399,7 +4511,11 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             }
         }
         .AvatarReady => ()
-        .AvatarTexturesClearAll => s.avatar_textures.clear()
+        .EmoteReady => ()
+        .AvatarTexturesClearAll => {
+            s.avatar_textures.clear()
+            s.warmed_avatar_keys.clear()
+        }
         .AvatarCacheStatsUpdated { files, bytes, cleared_notice } => {
             s.avatar_cache_files = files
             s.avatar_cache_bytes = bytes
@@ -6951,6 +7067,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
             s.llp_modal_open = false
             s.llp_dd_open = ""
+            s.go_live_logs_dirty = true
             mark_dirty(mut s)
         }
         .DeleteLiveLogPreset(idx) => {
@@ -6966,6 +7083,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 if (s.chat_overlay_behavior.preset_id == del_id && s.live_log_presets.len() > 0u64) {
                     s.chat_overlay_behavior.preset_id = s.live_log_presets[0].id.clone()
                 }
+                s.go_live_logs_dirty = true
                 mark_dirty(mut s)
                 toast(mut s, "Deleted Live Log '${del_name}'.", false)
             }
@@ -7083,6 +7201,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
         }
         .ClearAvatarCache => {
+            s.warmed_avatar_keys.clear()
             emit_cmd(mut s, .ClearAvatarCache)
             toast(mut s, "Clearing viewer avatar cache...", false)
         }
@@ -9127,11 +9246,65 @@ test "milestone 1c: moderation tombstones, WarmAvatar emission, local avatar URL
     let ov_after = feed_entry_to_overlay_item(s.feed[0])
     assert ov_after.moderated
 
-    // ClearAvatarCache emits command
+    // ClearAvatarCache emits command and clears dedupe set
     let cmds = ui.Cmds.new<DesktopMsg>()
     s.pending_cmds.clear()
+    s.warmed_avatar_keys.insert("twitch:alice")
     apply_msg(mut s, .ClearAvatarCache, mut cmds)
     assert s.pending_cmds.len() == 1u64 && s.pending_cmds[0] is .ClearAvatarCache
+    assert !s.warmed_avatar_keys.contains("twitch:alice")
+
+    // LogsPageLoaded and LiveLogRowsLoaded emit deduplicated WarmAvatar commands
+    s.pending_cmds.clear()
+    let sample_rows: Vec<FeedEntry> = [
+        FeedEntry { id: "h1", time_str: "12:00:01", platform: "twitch", user: "Alice", text: "hi" }
+        FeedEntry { id: "h2", time_str: "12:00:02", platform: "twitch", user: "alice", text: "again" }
+        FeedEntry { id: "h3", time_str: "12:00:03", platform: "stt", user: "Streamer", text: "mic" }
+        FeedEntry { id: "h4", time_str: "12:00:04", platform: "kick", user: "Bob", text: "yo", avatar_url: "https://files.kick.com/bob.png" }
+    ]
+    apply_backend_event(mut s, .LogsPageLoaded { rows: sample_rows.clone(), total: 4, offset: 0, summary: tc_eventlog.AlertSummary {} })
+    let warm_cnt: u64 = 0u64
+    for c in s.pending_cmds {
+        if (c is .WarmAvatar { .. }) { warm_cnt += 1u64 }
+    }
+    assert warm_cnt == 2u64
+    s.pending_cmds.clear()
+    s.active_live_log_id = "default-latest-session"
+    apply_backend_event(mut s, .LiveLogRowsLoaded { preset_id: "default-latest-session", rows: [FeedEntry { id: "h5", time_str: "12:00:05", platform: "twitch", user: "Alice", text: "dup" }], summary: tc_eventlog.AlertSummary {} })
+    assert s.pending_cmds.len() == 0u64
+
+    // effective_desktop_chat_style honors chat_override and log_use_chat_overlay_style=false
+    s.overlay_chat_tts_style.bg_color = "#111111"
+    s.overlay_chat_tts_style.platform_badge_mode = "icon"
+    s.overlay_chat_tts_style.show_user_avatars = true
+    s.overlay_chat_tts_style.chat_override.enabled = true
+    s.overlay_chat_tts_style.chat_override.bg_color = "#222222"
+    s.log_use_chat_overlay_style = true
+    let eff_ov = effective_desktop_chat_style(s)
+    assert eff_ov.bg_color == "#222222" && eff_ov.platform_badge_mode == "icon" && eff_ov.show_user_avatars
+    s.log_style.bg_color = "#333333"
+    s.log_style.platform_badge_mode = "both"
+    s.log_style.show_user_avatars = false
+    s.log_use_chat_overlay_style = false
+    let eff_lg = effective_desktop_chat_style(s)
+    assert eff_lg.bg_color == "#333333" && eff_lg.platform_badge_mode == "both" && !eff_lg.show_user_avatars
+
+    // WarmEmote deduplication + feed_entry_group_key
+    s.pending_cmds.clear()
+    let em_rows: Vec<FeedEntry> = [
+        FeedEntry { id: "e1", time_str: "12:00:01", platform: "twitch", user: "Alice", text: "Kappa Kappa", emotes_json: "[{\"start\":0,\"end\":5,\"id\":\"25\",\"name\":\"Kappa\"},{\"start\":6,\"end\":11,\"id\":\"25\",\"name\":\"Kappa\"}]" }
+        FeedEntry { id: "e2", time_str: "12:00:02", platform: "twitch", user: "Bob", text: "Kappa", emotes_json: "[{\"start\":0,\"end\":5,\"id\":\"25\",\"name\":\"Kappa\"}]" }
+    ]
+    enqueue_emote_warms_for_feed(mut s, em_rows.view_of())
+    let em_cnt: u64 = 0u64
+    for c in s.pending_cmds {
+        if (c is .WarmEmote(_)) { em_cnt += 1u64 }
+    }
+    assert em_cnt == 1u64
+    assert feed_entry_group_key("twitch", "42", "Alice", "message", false, false, false) == "twitch:id:42"
+    assert feed_entry_group_key("twitch", "42", "Alice", "sub", true, false, false).is_empty()
+    assert feed_entry_group_key("stt", "", "Streamer", "stt", false, false, false).is_empty()
+    assert feed_entry_group_key("twitch", "", "Alice", "chat", false, true, false).is_empty()
 }
 
 test "wave 3a: tokenless overlay default, port 0->8765, legacy placeholder migration, and #277 URLs" {

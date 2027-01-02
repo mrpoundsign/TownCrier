@@ -260,9 +260,12 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             draw_held_review_banner(held_msgs.view_of(), mut v)
         }
 
+        let chat_st = effective_desktop_chat_style(s)
+        let badge_mode = tc_ws.normalize_platform_badge_mode(chat_st.platform_badge_mode)
+        let show_avatars = chat_st.show_user_avatars
         let feed_cols: [ui.GridTrack; 5] = [
             ui.GridTrack.fixed(72.0)
-            ui.GridTrack.fixed(82.0)
+            ui.GridTrack.fixed(platform_service_col_width(badge_mode))
             ui.GridTrack.fixed(228.0)
             ui.GridTrack.fr(1.0)
             ui.GridTrack.fixed(104.0)
@@ -280,7 +283,7 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         } else {
             v.grid("feed_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(10.0, 4.0) }, feed_cols) { mut v =>
                 v.text("h_tm", "Time", tbl_hdr_st)
-                v.text("h_sv", "Service", tbl_hdr_st)
+                v.text("h_sv", platform_service_col_header(badge_mode), tbl_hdr_st)
                 v.text("h_us", "User", tbl_hdr_st)
                 v.text("h_ms", "Message", tbl_hdr_st)
                 v.text("h_st", "TTS Status", tbl_hdr_st)
@@ -303,21 +306,40 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 radius: 6.0
                 pad: ui.Insets.xy(10.0, 6.0)
             })
-            v.scroll("dash_feed", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+            let grp_st = v.style(ui.Style {
+                bg: .Some(tc_kit.surface())
+                hover_bg: .Some(tc_kit.card_hover())
+                border_w: 0.0
+                radius: 3.0
+                pad: ui.Insets.xy(10.0, 2.5)
+            })
+            let grp_on = s.log_group_consecutive_messages
+            let prev_key = ""
+            v.scroll("dash_feed", ui.Box.col(2.0).with_w(.Fill).with_h(.Fill)) { mut v =>
                 for i in 0..visible_feed.len() {
                     let row = visible_feed[i]
-                    let rst = if (row.is_paid) { paid_st } else { norm_st }
+                    let cur_key = if (grp_on) {
+                        feed_entry_group_key(row.platform, row.user_id, row.user, row.kind, row.is_paid, row.held_for_review, row.moderated)
+                    } else {
+                        ""
+                    }
+                    let grouped = grp_on && !cur_key.is_empty() && prev_key == cur_key
+                    prev_key = cur_key
+                    let rst = if (row.is_paid) { paid_st } else if (grouped) { grp_st } else { norm_st }
                     v.grid("fr_${i}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: rst }, feed_cols) { mut v =>
                         v.text("tm", row.time_str, mono_st)
-                        v.row("svc", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.badge(mut v, "pl", tc_kit.platform_label(row.platform), tc_kit.platform_color(row.platform), tc_kit.white(), .None, false)
-                        }
-                        v.row("usr_c", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            if (s.overlay_chat_tts_style.show_user_avatars) {
-                                let av_id = s.avatar_textures.lookup(viewer_key(row.platform, row.user)) ?? ui.ImageId.none()
-                                tc_kit.avatar_or_image(mut v, "av", row.user, 20.0, tc_kit.platform_color(row.platform), av_id)
+                        if (grouped) {
+                            v.row("svc_empty", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
+                            v.row("usr_empty", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
+                        } else {
+                            draw_platform_service_cell(mut v, "svc", row.platform, badge_mode, 16.0)
+                            v.row("usr_c", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                if (show_avatars) {
+                                    let av_id = s.avatar_textures.lookup(viewer_key(row.platform, row.user)) ?? ui.ImageId.none()
+                                    tc_kit.avatar_or_image(mut v, "av", row.user, 20.0, tc_kit.platform_color(row.platform), av_id)
+                                }
+                                tc_kit.link(mut v, "usr", row.user, .OpenModViewerModal { event_id: row.id.clone(), platform: row.platform.clone(), user: row.user.clone(), user_id: row.user_id.clone() })
                             }
-                            tc_kit.link(mut v, "usr", row.user, .OpenModViewerModal { event_id: row.id.clone(), platform: row.platform.clone(), user: row.user.clone(), user_id: row.user_id.clone() })
                         }
                         v.col("msg_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
                             v.row("msg_top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
@@ -329,7 +351,7 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                     }
                                     tc_kit.badge(mut v, "bd", row.badge, bbg, bfg, bbd, false)
                                 }
-                                v.text("msg", row.text, body_st)
+                                draw_message_with_emotes(mut v, "msg", row.platform, row.text, row.emotes_json, s.emote_textures, body_st)
                             }
                             let tr = row.translated_text.trim()
                             if (!tr.is_empty()) {

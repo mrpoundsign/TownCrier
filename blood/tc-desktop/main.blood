@@ -309,10 +309,11 @@ struct OverlaySummaryResp {
     pub total_redemptions: i64 = 0
 }
 
-@derive(Eq, Show)
 struct PopoutState {
     preset: tc_ws.LiveLogPreset
     chat_behavior: tc_ws.ChatOverlayBehavior = tc_ws.ChatOverlayBehavior {}
+    chat_style: tc_ws.ChatTTSOverlayStyle = tc_ws.ChatTTSOverlayStyle {}
+    group_consecutive_messages: bool = false
     entries: Vec<tc_ws.OverlayFeedItem> = []
     summary: OverlaySummaryResp = OverlaySummaryResp {}
     server_port: u16 = 8765u16
@@ -320,6 +321,10 @@ struct PopoutState {
     tick: u64 = 0u64
     status: str = "Connecting..."
     chat_input: str = ""
+    avatar_textures: Map<str, ui.ImageId> = Map.new()
+    pending_avatar_uploads: Vec<(str, Vec<u8>)> = []
+    emote_textures: Map<str, (ui.ImageId, u32, u32)> = Map.new()
+    pending_emote_uploads: Vec<(str, Vec<u8>, u32, u32)> = []
 }
 
 @derive(Eq, Show)
@@ -387,10 +392,12 @@ fn draw_popout_window(s: PopoutState, mut v: ui.View<PopoutMsg>) {
         font: ui.Font { scale: 11.5 / 13.0, face: ui.FACE_REGULAR, size_pt: 11.5, explicit_face: true, line_height: 16.0, trim_line_height: false }
         color: .Some(tc_kit.text_secondary())
     })
+    let badge_mode = tc_ws.normalize_platform_badge_mode(s.chat_style.platform_badge_mode)
+    let show_avatars = s.chat_style.show_user_avatars
     let pop_cols: [ui.GridTrack; 5] = [
         ui.GridTrack.fixed(72.0)
-        ui.GridTrack.fixed(82.0)
-        ui.GridTrack.fixed(185.0)
+        ui.GridTrack.fixed(platform_service_col_width(badge_mode))
+        ui.GridTrack.fixed(196.0)
         ui.GridTrack.fr(1.0)
         ui.GridTrack.fixed(92.0)
     ]
@@ -429,7 +436,7 @@ fn draw_popout_window(s: PopoutState, mut v: ui.View<PopoutMsg>) {
         }
         v.grid("p_hdr_cols", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(10.0, 5.0) }, pop_cols) { mut v =>
             v.text("c1", "Time", tbl_hdr_st)
-            v.text("c2", "Service", tbl_hdr_st)
+            v.text("c2", platform_service_col_header(badge_mode), tbl_hdr_st)
             v.text("c3", "User", tbl_hdr_st)
             v.text("c4", "Message", tbl_hdr_st)
             v.text("c5", "TTS Status", tbl_hdr_st)
@@ -440,7 +447,7 @@ fn draw_popout_window(s: PopoutState, mut v: ui.View<PopoutMsg>) {
                 v.text("pem", "No matching events yet.", muted_st)
             } else {
                 let scroll_dn = if (!s.preset.scroll_direction.is_empty()) { s.preset.scroll_direction == "down" } else { s.chat_behavior.scroll_direction == "down" }
-                let grp_on = if (s.preset.group_messages == "on") { true } else if (s.preset.group_messages == "off") { false } else { s.chat_behavior.group_messages }
+                let grp_on = if (s.preset.group_messages == "on") { true } else if (s.preset.group_messages == "off") { false } else { s.group_consecutive_messages }
                 let prev_key = ""
                 let last_day: i64 = 0
                 let total = s.entries.len()
@@ -450,31 +457,45 @@ fn draw_popout_window(s: PopoutState, mut v: ui.View<PopoutMsg>) {
                     let cur_day = format_date_key(it.ts_ms)
                     if (cur_day > 0 && cur_day != last_day) {
                         last_day = cur_day
+                        prev_key = ""
                         v.row("dh_${idx}", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_style(date_bar_st)) { mut v =>
                             v.text("dt", format_date_heading(it.ts_ms), date_hdr_st)
                         }
                     }
-                    let cur_key = "${it.platform}:${it.user}"
-                    let grouped = grp_on && !it.is_paid && prev_key == cur_key
-                    prev_key = if (it.is_paid) { "" } else { cur_key }
+                    let cur_key = if (grp_on) {
+                        feed_entry_group_key(it.platform, it.user_id, it.user, it.event_kind, it.is_paid, it.held_for_review, it.moderated)
+                    } else {
+                        ""
+                    }
+                    let grouped = grp_on && !cur_key.is_empty() && prev_key == cur_key
+                    prev_key = cur_key
                     let rst = v.style(ui.Style {
                         bg: .Some(if (it.is_paid) { tc_kit.paid_row() } else { tc_kit.surface() })
-                        border_w: 1.0
+                        border_w: if (grouped) { 0.0 } else { 1.0 }
                         border: .Some(if (it.is_paid) { tc_kit.paid_border().with_alpha(0.70) } else { tc_kit.border_subtle() })
-                        radius: 6.0
-                        pad: ui.Insets.xy(10.0, if (grouped) { 3.0 } else { 5.0 })
+                        radius: if (grouped) { 3.0 } else { 6.0 }
+                        pad: ui.Insets.xy(10.0, if (grouped) { 2.5 } else { 5.0 })
                     })
                     v.grid("pm_${idx}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rst }, pop_cols) { mut v =>
-                        if (!grouped) {
-                            v.text("tm", it.time_str, mono_st)
-                            v.row("pl_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                                tc_kit.badge(mut v, "pl", tc_kit.platform_label(it.platform), tc_kit.platform_color(it.platform), tc_kit.white(), .None, false)
-                            }
-                            v.text("us", truncate_username(it.user, 22u64), tc_kit.st_accent(mut v))
+                        v.text("tm", it.time_str, mono_st)
+                        if (grouped) {
+                            v.row("pl_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
+                            v.row("us_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
                         } else {
-                            v.text("tm", "", mono_st)
-                            v.text("pl_c", "", mono_st)
-                            v.text("us", "", mono_st)
+                            let is_stt_row = std.text.ascii_lower_str(it.event_kind.trim()) == "stt" || std.text.ascii_lower_str(it.platform.trim()) == "stt"
+                            let eff_plat = if (is_stt_row) { "stt" } else { it.platform }
+                            draw_platform_service_cell(mut v, "pl_c", eff_plat, badge_mode, 16.0)
+                            if (is_stt_row) {
+                                v.row("us_empty", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
+                            } else {
+                                v.row("us_c", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    if (show_avatars && !it.user.trim().is_empty()) {
+                                        let av_id = s.avatar_textures.lookup(viewer_key(it.platform, it.user)) ?? ui.ImageId.none()
+                                        tc_kit.avatar_or_image(mut v, "av", it.user, 20.0, tc_kit.platform_color(it.platform), av_id)
+                                    }
+                                    v.text("us", truncate_username(it.user, 20u64), tc_kit.st_accent(mut v))
+                                }
+                            }
                         }
                         v.col("tx_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
                             v.row("tx_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
@@ -486,7 +507,7 @@ fn draw_popout_window(s: PopoutState, mut v: ui.View<PopoutMsg>) {
                                     }
                                     tc_kit.badge(mut v, "bd", it.badge.trim(), bbg, bfg, bbd, false)
                                 }
-                                v.text("tx", it.text, body_st)
+                                draw_message_with_emotes(mut v, "tx", it.platform, it.text, it.emotes_json, s.emote_textures, body_st)
                             }
                             let tr = it.translated_text.trim()
                             if (!tr.is_empty()) {
@@ -545,7 +566,81 @@ fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, pre
     (out, sum, "SQLite")
 }
 
-fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig, auth_token: str, db_path: str) -> u8 needs {
+fn load_popout_avatars(
+    entries: [tc_ws.OverlayFeedItem],
+    mut local_store: tc_ws.AvatarStore,
+    mut loaded_etags: Map<str, str>,
+    port: u16,
+    token: str,
+    av_upd_tx: std.sync.Sink<(str, Vec<u8>)>,
+) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let now_s = std.time.wall_ns() / 1_000_000_000
+    let seen: Set<str> = Set.new()
+    for it in entries {
+        if (!tc_ws.is_supported_avatar_platform(it.platform) || it.user.trim().is_empty()) { continue }
+        let vkey = viewer_key(it.platform, it.user)
+        if (seen.contains(vkey)) { continue }
+        seen.insert(vkey.clone())
+        let (cached_opt, _need_ref) = local_store.peek_cached(it.platform, it.user, "thumb", now_s)
+        if (cached_opt is .Some(entry)) {
+            let prev_et = loaded_etags.lookup(vkey) ?? ""
+            if (prev_et != entry.etag || prev_et.is_empty()) {
+                if (tc_ws.decode_avatar_to_circular_rgba(entry.data.view_of(), tc_ws.AVATAR_UI_SIZE) is .Some(rgba)) {
+                    loaded_etags.insert(vkey.clone(), entry.etag.clone())
+                    let _ = av_upd_tx.try_send((vkey, rgba))
+                }
+            }
+            continue
+        }
+        // Fallback: ask running main process via /api/overlay/avatar (triggers on-demand warm)
+        if (loaded_etags.contains(vkey)) { continue }
+        let q: Map<str, str> = Map.new()
+        q.insert("platform", std.text.ascii_lower_str(it.platform.trim()))
+        q.insert("user", it.user.trim())
+        q.insert("size", "thumb")
+        if (!it.channel.trim().is_empty()) {
+            q.insert("channel", it.channel.trim())
+        }
+        let url = tc_ws.build_overlay_url("127.0.0.1", port, token, "/api/overlay/avatar", q)
+        let bytes_opt: Option<Vec<u8>> = try {
+            let resp = http.Client.execute(http.ClientRequest.get(url))?.filter_status_ok()?
+            .Some(resp.body)
+        } catch { _ => .None }
+        if (bytes_opt is .Some(body)) {
+            if (body.len() > 0u64) {
+                if (tc_ws.decode_avatar_to_circular_rgba(body.view_of(), tc_ws.AVATAR_UI_SIZE) is .Some(rgba)) {
+                    loaded_etags.insert(vkey.clone(), "http")
+                    let _ = av_upd_tx.try_send((vkey, rgba))
+                }
+            }
+        }
+    }
+}
+
+fn load_popout_emotes(
+    entries: [tc_ws.OverlayFeedItem],
+    cache_dir: str,
+    mut loaded_urls: Set<str>,
+    mut failed_at: Map<str, i64>,
+    em_upd_tx: std.sync.Sink<(str, Vec<u8>, u32, u32)>,
+) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let now_s = std.time.wall_ns() / 1_000_000_000
+    for it in entries {
+        let em_trim = it.emotes_json.trim()
+        if (em_trim.is_empty() || em_trim == "[]") { continue }
+        let spans = tc_chat.parse_emote_spans_json(em_trim)
+        for sp in spans {
+            let norm = tc_chat.normalize_twitch_emote_url(sp.image_url(it.platform))
+            if (norm.is_empty() || loaded_urls.contains(norm)) { continue }
+            if (load_or_fetch_emote_rgba(cache_dir, norm, mut failed_at, now_s, true) is .Some((k, rgba, w, h))) {
+                loaded_urls.insert(k.clone())
+                let _ = em_upd_tx.try_send((k, rgba, w, h))
+            }
+        }
+    }
+}
+
+fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig, auth_token: str, db_path: str, avatar_cache_dir: str, emote_cache_dir: str) -> u8 needs {
     ui.WindowHost, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, tc_sherpa.WinAudioSys, tc_sherpa.SherpaSys,
 } {
     let presets = if (persisted.live_log_presets.len() == 0u64) { tc_ws.default_live_log_presets() } else { persisted.live_log_presets.clone() }
@@ -558,11 +653,18 @@ fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig,
     } else {
         persisted.overlay_token.trim()
     }
+    let eff_style = if (persisted.log_use_chat_overlay_style) {
+        persisted.overlay_chat_tts_style.effective_chat_style()
+    } else {
+        persisted.log_style.clone()
+    }
     let (init_entries, init_sum, init_st) = fetch_popout_entries(eff_port, preset.id, eff_tok, db_path, preset)
     let s = PopoutState {
         preset: preset.clone()
         chat_behavior: persisted.chat_overlay_behavior.clone()
-        entries: init_entries
+        chat_style: eff_style.clone()
+        group_consecutive_messages: persisted.log_group_consecutive_messages
+        entries: init_entries.clone()
         summary: init_sum
         server_port: eff_port
         overlay_token: eff_tok.clone()
@@ -578,17 +680,41 @@ fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig,
     let stop_pop = std.sync.Atomic.new(false)
     let upd_ch = std.sync.Channel.new<(Vec<tc_ws.OverlayFeedItem>, OverlaySummaryResp, str)>(8)
     let upd_tx = upd_ch.sink()
+    let av_upd_ch = std.sync.Channel.new<(str, Vec<u8>)>(256)
+    let av_upd_tx = av_upd_ch.sink()
+    let em_upd_ch = std.sync.Channel.new<(str, Vec<u8>, u32, u32)>(256)
+    let em_upd_tx = em_upd_ch.sink()
     let p_port = eff_port
     let p_tok = eff_tok.clone()
     let p_db = db_path.clone()
     let p_preset = preset.clone()
+    let p_av_dir = avatar_cache_dir.clone()
+    let p_em_dir = emote_cache_dir.clone()
+    let p_show_av = eff_style.show_user_avatars
+    let p_init_entries = init_entries
 
     scope {
         let poll_task = fork {
+            let local_store = tc_ws.AvatarStore.new(p_av_dir)
+            let loaded_etags: Map<str, str> = Map.new()
+            let loaded_emotes: Set<str> = Set.new()
+            let failed_emotes: Map<str, i64> = Map.new()
+            if (p_init_entries.len() > 0u64) {
+                if (p_show_av) {
+                    load_popout_avatars(p_init_entries.view_of(), mut local_store, mut loaded_etags, p_port, p_tok, av_upd_tx)
+                }
+                load_popout_emotes(p_init_entries.view_of(), p_em_dir, mut loaded_emotes, mut failed_emotes, em_upd_tx)
+            }
             while (!stop_pop.load(.Relaxed)) {
                 std.sys.Clock.sleep(std.time.millis(1000))
                 if (stop_pop.load(.Relaxed)) { break }
                 let triple = fetch_popout_entries(p_port, p_preset.id, p_tok, p_db, p_preset)
+                if (triple.0.len() > 0u64) {
+                    if (p_show_av) {
+                        load_popout_avatars(triple.0.view_of(), mut local_store, mut loaded_etags, p_port, p_tok, av_upd_tx)
+                    }
+                    load_popout_emotes(triple.0.view_of(), p_em_dir, mut loaded_emotes, mut failed_emotes, em_upd_tx)
+                }
                 let _ = upd_tx.try_send(triple)
             }
         }
@@ -597,31 +723,105 @@ fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig,
             if (msg is .Tick) { cmds.after(std.time.millis(100), .Tick) }
             move cmds
         }
-        ui.Window.run_with(mut sh, mut scene, mut s, 100u64, draw_popout_window) { mut st, move msg, move cmds =>
-            match (move msg) {
-                .Tick => {
-                    st.tick += 1u64
-                    for _ in 0..4 {
-                        match (upd_ch.try_recv()) {
-                            .Ok((rows, sum, lbl)) => {
-                                st.entries = rows
-                                st.summary = sum
-                                st.status = lbl
-                            }
-                            _ => break
-                        }
-                    }
-                    cmds.after(std.time.millis(100), .Tick)
+        let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let host_evs: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+        let outline_text = ui.OutlineText {}
+        let loop_alive = true
+        while (loop_alive && sh.is_open()) {
+            for _ in 0..32 {
+                match (av_upd_ch.try_recv()) {
+                    .Ok(pair) => s.pending_avatar_uploads.push(pair)
+                    _ => break
                 }
-                .SetChatInput(t) => st.chat_input = t
-                .SendChat => st.chat_input = ""
-                .Close => cmds.quit()
             }
-            move cmds
+            if (s.pending_avatar_uploads.len() > 0u64) {
+                let uploads = std.mem.take(mut s.pending_avatar_uploads)
+                let sz = tc_ws.AVATAR_UI_SIZE.to_u64()
+                for pair in uploads {
+                    let ak = pair.0.clone()
+                    let rgba48 = pair.1
+                    let next_id = match (s.avatar_textures.lookup(ak)) {
+                        .Some(prev_id) => ui.Window.replace_image(mut sh, prev_id, rgba48.view_of(), sz, sz)
+                        .None => ui.Window.upload_image(mut sh, rgba48.view_of(), sz, sz)
+                    }
+                    s.avatar_textures.insert(ak, next_id)
+                }
+                scene.invalidate()
+            }
+            for _ in 0..32 {
+                match (em_upd_ch.try_recv()) {
+                    .Ok(item) => s.pending_emote_uploads.push(item)
+                    _ => break
+                }
+            }
+            if (s.pending_emote_uploads.len() > 0u64) {
+                let e_uploads = std.mem.take(mut s.pending_emote_uploads)
+                for item in e_uploads {
+                    let ek = item.0.clone()
+                    let rgba = item.1
+                    let ew = item.2
+                    let eh = item.3
+                    let next_id = match (s.emote_textures.lookup(ek)) {
+                        .Some((prev_id, prev_w, prev_h)) => {
+                            if (prev_w == ew && prev_h == eh && !prev_id.is_none()) {
+                                ui.Window.replace_image(mut sh, prev_id, rgba.view_of(), ew.to_u64(), eh.to_u64())
+                            } else {
+                                ui.Window.release_image(mut sh, prev_id)
+                                ui.Window.upload_image(mut sh, rgba.view_of(), ew.to_u64(), eh.to_u64())
+                            }
+                        }
+                        .None => ui.Window.upload_image(mut sh, rgba.view_of(), ew.to_u64(), eh.to_u64())
+                    }
+                    s.emote_textures.insert(ek, (next_id, ew, eh))
+                }
+                scene.invalidate()
+            }
+            for _ in 0..4 {
+                match (upd_ch.try_recv()) {
+                    .Ok((rows, sum, lbl)) => {
+                        s.entries = rows
+                        s.summary = sum
+                        s.status = lbl
+                        scene.invalidate()
+                    }
+                    _ => break
+                }
+            }
+            ui.engine.sync_field_clipboard_out(mut scene, sh.host_handle())
+            let fk = scene.step_host_with(s, mut sh, draw_popout_window)
+            let active = scene.wants_frame()
+            if (!(fk is .Idle) || sh.has_pending_submit() || active) {
+                let _ = sh.present(mut scene, fk, active)
+            }
+            let ev_slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut host_evs, 0u64, 32u64)
+            loop_alive = ui.Window.poll_inputs_with(mut sh, 50u64, mut ev_slice, mut scene, mut s, outline_text, draw_popout_window) { mut st, move msg, move cmds =>
+                match (move msg) {
+                    .Tick => {
+                        st.tick += 1u64
+                        cmds.after(std.time.millis(100), .Tick)
+                    }
+                    .SetChatInput(t) => st.chat_input = t
+                    .SendChat => st.chat_input = ""
+                    .Close => cmds.quit()
+                }
+                move cmds
+            }
         }
         stop_pop.store(true, .Release)
         let _ = std.tasks.Task.join_ok(move poll_task)
     }
+    s.avatar_textures.for_each { _k, id =>
+        ui.Window.release_image(mut sh, id)
+    }
+    s.avatar_textures.clear()
+    s.emote_textures.for_each { _k, entry =>
+        ui.Window.release_image(mut sh, entry.0)
+    }
+    s.emote_textures.clear()
+    std.sync.Sink.release(move em_upd_tx)
+    std.sync.Channel.release(move em_upd_ch)
+    std.sync.Sink.release(move av_upd_tx)
+    std.sync.Channel.release(move av_upd_ch)
     std.sync.Sink.release(move upd_tx)
     std.sync.Channel.release(move upd_ch)
     0u8
@@ -1258,10 +1458,26 @@ pub fn build_cli_persisted_config(cfg: tc_config.GoConfig) -> DesktopPersistedCo
     for gp in cfg.logging.live_logs {
         llps.push(go_live_log_to_ws(gp))
     }
+    let ws_style_raw = cfg.websocket.overlay_style_json.trim()
+    let ov_style = if (!ws_style_raw.is_empty()) {
+        tc_ws.parse_chat_tts_overlay_style_json(ws_style_raw)
+    } else {
+        tc_ws.ChatTTSOverlayStyle {}
+    }
+    let log_style_raw = cfg.logging.log_style_json.trim()
+    let lg_style = if (!log_style_raw.is_empty()) {
+        tc_ws.parse_chat_tts_overlay_style_json(log_style_raw)
+    } else {
+        tc_ws.ChatTTSOverlayStyle {}
+    }
     DesktopPersistedConfig {
         remote_url: cfg.remote.endpoint_url.clone()
         server_port: normalize_server_port_u16(cfg.websocket.port.to_u16())
         overlay_token: ""
+        overlay_chat_tts_style: ov_style
+        log_style: lg_style
+        log_use_chat_overlay_style: cfg.logging.effective_use_chat_overlay_style()
+        log_group_consecutive_messages: cfg.logging.group_consecutive_messages
         live_log_presets: llps
         chat_overlay_behavior: tc_ws.ChatOverlayBehavior {
             preset_id: cfg.websocket.chat_overlay_preset_id.clone()
@@ -1334,7 +1550,7 @@ pub fn main() -> u8 {
             }
             if (arg == "--live-log") {
                 let pid = if (i + 1 < args.len()) { args[i + 1].clone() } else { "default-latest-session" }
-                return run_live_log_popout_window(pid, legacy_persisted, saved_ws_auth, db_path)
+                return run_live_log_popout_window(pid, legacy_persisted, saved_ws_auth, db_path, paths.avatar_cache_dir.clone(), paths.emote_cache_dir.clone())
             }
         }
 
@@ -1465,6 +1681,9 @@ pub fn main() -> u8 {
         s.historical_sessions = saved_sessions
         hydrate_go_secrets_from_keyring(mut s)
         auto_connect_enabled_platforms(mut s)
+        enqueue_avatar_warms_for_feed(mut s, s.feed.view_of())
+        enqueue_avatar_warms_for_viewers(mut s, s.viewers.view_of())
+        enqueue_emote_warms_for_feed(mut s, s.feed.view_of())
         emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
         s.config_snapshots = list_config_snapshots(cfg_path)
         s.now_ms = wall_now_ms()
@@ -1603,12 +1822,16 @@ pub fn main() -> u8 {
             overlay_chat_x: s.overlay_chat_x
             overlay_chat_y: s.overlay_chat_y
             overlay_chat_w: s.overlay_chat_w
+            avatar_warm_wait_ms: 1200
         })
         sync_server_state(server_state, s)
         let avatar_store = std.sync.Shared.new_mutex(tc_ws.AvatarStore.new(paths.avatar_cache_dir.clone()))
         let twitch_token_shared = std.sync.Shared.new_mutex(if (s.platforms.len() > 0) { s.platforms[0].oauth_token.clone() } else { "" })
-        let avatar_cmd_ch = std.sync.Channel.new<AvatarWorkerCmd>(128)
+        let avatar_cmd_ch = std.sync.Channel.new<AvatarWorkerCmd>(512)
         let avatar_cmd_tx = avatar_cmd_ch.sink()
+        let emote_cmd_ch = std.sync.Channel.new<EmoteWorkerCmd>(512)
+        let emote_cmd_tx = emote_cmd_ch.sink()
+        let emote_dir_path = paths.emote_cache_dir.clone()
         let remote_url_shared = std.sync.Shared.new_mutex(s.remote_url.clone())
         let remote_bearer_shared = std.sync.Shared.new_mutex(s.remote_bearer.clone())
         let spoken_langs_shared = std.sync.Shared.new_mutex(s.stt_spoken_langs.clone())
@@ -1803,6 +2026,13 @@ pub fn main() -> u8 {
                     std.sync.Shared.release_mutex(move tw_s)
                     std.sync.Sink.release(move av_ev)
                     std.sync.Shared.release_mutex(move av_s)
+                }
+            }
+            let emote_task = fork {
+                provide { http.Client.Live } {
+                    let em_ev = std.sync.Sink.share(ev_tx)
+                    run_emote_worker(emote_dir_path, emote_cmd_ch, em_ev, stop_flag)
+                    std.sync.Sink.release(move em_ev)
                 }
             }
             let srv_cfg_shared = std.sync.Shared.new_mutex((s.server_bind_host.clone(), s.server_port))
@@ -2027,6 +2257,28 @@ pub fn main() -> u8 {
                     }
                     scene.invalidate()
                 }
+                if (s.pending_emote_uploads.len() > 0u64) {
+                    let e_uploads = std.mem.take(mut s.pending_emote_uploads)
+                    for item in e_uploads {
+                        let ek = item.0.clone()
+                        let rgba = item.1
+                        let ew = item.2
+                        let eh = item.3
+                        let next_id = match (s.emote_textures.lookup(ek)) {
+                            .Some((prev_id, prev_w, prev_h)) => {
+                                if (prev_w == ew && prev_h == eh && !prev_id.is_none()) {
+                                    ui.Window.replace_image(mut sh, prev_id, rgba.view_of(), ew.to_u64(), eh.to_u64())
+                                } else {
+                                    ui.Window.release_image(mut sh, prev_id)
+                                    ui.Window.upload_image(mut sh, rgba.view_of(), ew.to_u64(), eh.to_u64())
+                                }
+                            }
+                            .None => ui.Window.upload_image(mut sh, rgba.view_of(), ew.to_u64(), eh.to_u64())
+                        }
+                        s.emote_textures.insert(ek, (next_id, ew, eh))
+                    }
+                    scene.invalidate()
+                }
                 if (s.pending_plugin_image_releases.len() > 0u64) {
                     let releases = std.mem.take(mut s.pending_plugin_image_releases)
                     for rid in releases {
@@ -2242,7 +2494,7 @@ pub fn main() -> u8 {
                                     stt_unload_local_flag.store(true, .Release)
                                 }
                             }
-                            .Speak { id, platform, user, text, spoken_prefix, clean_body, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, blend, is_preview, log_event, .. } => {
+                            .Speak { id, platform, user, text, spoken_prefix, clean_body, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, blend, is_preview, log_event, emotes_json, .. } => {
                                 let stamped_epoch = skip_epoch.load(.Relaxed)
                                 let _ = cmd_tx.try_send(.Speak {
                                     id: id.clone(), platform: platform.clone(), user: user.clone(), text: text.clone()
@@ -2250,7 +2502,7 @@ pub fn main() -> u8 {
                                     voice: voice.clone()
                                     speed: speed, pitch_st: pitch_st, gain: gain, pan: pan
                                     is_paid: is_paid, auto_translate: auto_translate, blend: blend.clone(), epoch: stamped_epoch
-                                    is_preview: is_preview, log_event: log_event
+                                    is_preview: is_preview, log_event: log_event, emotes_json: emotes_json.clone()
                                 })
                             }
                             .SetMicEnabled(en, src_name) => {
@@ -2473,6 +2725,9 @@ pub fn main() -> u8 {
                             .WarmAvatar { platform, channel, user, live_url } => {
                                 let _ = avatar_cmd_tx.try_send(.Warm { platform: platform.clone(), channel: channel.clone(), user: user.clone(), live_url: live_url.clone() })
                             }
+                            .WarmEmote(url) => {
+                                let _ = emote_cmd_tx.try_send(.Warm(url.clone()))
+                            }
                             .ClearAvatarCache => { let _ = avatar_cmd_tx.try_send(.Clear) }
                             .PruneAvatarCache => { let _ = avatar_cmd_tx.try_send(.Prune) }
                             .RefreshAvatarStats => { let _ = avatar_cmd_tx.try_send(.Stats) }
@@ -2537,6 +2792,9 @@ pub fn main() -> u8 {
                             })
                             got_inbound = true
                         }
+                        .Ok(.WarmAvatar { platform, channel, user }) => {
+                            let _ = avatar_cmd_tx.try_send(.Warm { platform: platform, channel: channel, user: user, live_url: "" })
+                        }
                         _ => break
                     }
                 }
@@ -2571,6 +2829,9 @@ pub fn main() -> u8 {
                                 }
                                 .AvatarReady { key, rgba48, .. } => {
                                     state.pending_avatar_uploads.push((key, rgba48))
+                                }
+                                .EmoteReady { url, rgba, w, h } => {
+                                    state.pending_emote_uploads.push((url, rgba, w, h))
                                 }
                                 .AvatarTexturesClearAll => {
                                     state.pending_avatar_uploads.clear()
@@ -2694,6 +2955,7 @@ pub fn main() -> u8 {
             let _ = std.tasks.Task.join_ok(move path_dlg_task)
             let _ = std.tasks.Task.join_ok(move tts_task)
             let _ = std.tasks.Task.join_ok(move avatar_task)
+            let _ = std.tasks.Task.join_ok(move emote_task)
             let _ = std.tasks.Task.join_ok(move http_task)
             std.sync.Shared.release_mutex(move srv_cfg_shared)
             let _ = std.tasks.Task.join_ok(move tw_task)
@@ -2708,6 +2970,10 @@ pub fn main() -> u8 {
             ui.Window.release_image(mut sh, id)
         }
         s.avatar_textures.clear()
+        s.emote_textures.for_each { _k, entry =>
+            ui.Window.release_image(mut sh, entry.0)
+        }
+        s.emote_textures.clear()
         s.plugin_image_textures.for_each { _k, entry =>
             ui.Window.release_image(mut sh, entry.0)
         }
@@ -2726,6 +2992,7 @@ pub fn main() -> u8 {
         std.sync.Sink.release(move path_dlg_tx)
         std.sync.Sink.release(move plugin_meta_tx)
         std.sync.Sink.release(move avatar_cmd_tx)
+        std.sync.Sink.release(move emote_cmd_tx)
         std.sync.Sink.release(move job_tx)
         std.sync.Sink.release(move player_tx)
         std.sync.Sink.release(move rec_tx)
@@ -2751,6 +3018,7 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move path_dlg_ch)
         std.sync.Channel.release(move plugin_meta_ch)
         std.sync.Channel.release(move avatar_cmd_ch)
+        std.sync.Channel.release(move emote_cmd_ch)
         std.sync.Channel.release(move job_ch)
         std.sync.Channel.close_drain(move player_ch) { move p => tc_audio.PulsePlayer.close(move p) }
         std.sync.Channel.close_drain(move rec_ch) { move opt => match (move opt) { .Some(r) => tc_audio.PulseRecorder.close(move r), .None => () } }

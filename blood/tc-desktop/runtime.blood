@@ -29,6 +29,7 @@ pub enum RuntimeCmd {
         epoch: u64 = 0u64
         is_preview: bool = false
         log_event: bool = true
+        emotes_json: str = "[]"
     }
     PlayPreset(str)
     PlayChime
@@ -146,6 +147,7 @@ pub enum RuntimeCmd {
     RefreshLanIps
     RestartControlServer { bind_host: str, port: u16 }
     WarmAvatar { platform: str, channel: str, user: str, live_url: str }
+    WarmEmote(str)
     ClearAvatarCache
     PruneAvatarCache
     RefreshAvatarStats
@@ -254,6 +256,7 @@ pub enum BackendEvent {
     ServerStatus { ok: bool, port: u16, url: str }
     LanIpsLoaded(Vec<str>)
     AvatarReady { key: str, rgba48: Vec<u8>, etag: str }
+    EmoteReady { url: str, rgba: Vec<u8>, w: u32, h: u32 }
     AvatarCacheStatsUpdated { files: u64, bytes: u64, cleared_notice: str }
     AvatarTexturesClearAll
     ServerApiSpeak { text: str, voice: str }
@@ -1552,7 +1555,7 @@ pub fn run_tts_worker(
             .Ok(cmd) => {
                 match (cmd) {
                     .Shutdown => break
-                    .Speak { id, platform, user, text, spoken_prefix, clean_body, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, blend, epoch, is_preview, log_event } => {
+                    .Speak { id, platform, user, text, spoken_prefix, clean_body, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, blend, epoch, is_preview, log_event, emotes_json } => {
                         if (panic_flag.load(.Relaxed) || skip_epoch.load(.Relaxed) != epoch) { continue }
                         let body_to_translate = if (!clean_body.is_empty()) { clean_body.clone() } else { text.clone() }
                         let spoken_text = text.clone()
@@ -1628,7 +1631,7 @@ pub fn run_tts_worker(
                             let _ = db_tx.try_send(.AppendEvent(EventInsertArgs {
                                 id: id.clone(), platform: platform.clone(), user: user.clone(), text: text.clone()
                                 spoken_text: spoken_text.clone(), voice: voice.clone()
-                                status: "Spoken", is_paid: is_paid, now_ms: ts
+                                status: "Spoken", is_paid: is_paid, now_ms: ts, emotes_json: emotes_json.clone()
                             }))
                         }
                     }
