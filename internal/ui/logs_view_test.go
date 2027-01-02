@@ -2180,8 +2180,11 @@ func TestLogsViewScrollUpOrderSummaryPositionAndInfiniteScroll(t *testing.T) {
 	sess.SetEventLogger(mgr)
 
 	ctx := context.Background()
-	day1 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.Local)
-	day2 := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
+	now := time.Now().In(time.Local)
+	d1 := now.AddDate(0, 0, -2)
+	d2 := now.AddDate(0, 0, -1)
+	day1 := time.Date(d1.Year(), d1.Month(), d1.Day(), 12, 0, 0, 0, time.Local)
+	day2 := time.Date(d2.Year(), d2.Month(), d2.Day(), 12, 0, 0, 0, time.Local)
 	for i := range 150 {
 		ts := day1.Add(time.Duration(i) * time.Second)
 		if i >= 75 {
