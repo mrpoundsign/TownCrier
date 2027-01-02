@@ -125,7 +125,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: ${{ needs.sherpa-directml.outputs.artifact_name }}
-          path: build/cache/sherpa-directml-v1.13.8
+          path: build/cache/sherpa-directml-v1.13.8-ort1.24.4
 
       - name: Download Go Modules
         run: |
